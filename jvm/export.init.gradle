@@ -1,8 +1,8 @@
 // Writes what `bloody` needs to know about one Android variant to a JSON file.
-// Usage: gradlew -I export.init.gradle -Pbloody.variant=V -Pbloody.out=FILE bloodyExport
-// `-Pbloody.base=DIR bloodyBase` instead makes the variant's APK without the app's own code and resources, which `bloody` then adds.
-// `-Pbloody.answer=FILE assembleV` makes all of the APK if the variant is a release and says in which folder, and otherwise only says that it isn't one.
-// `-Pbloody.base=DIR bloodyTests` says how to compile and run its unit tests, in the folder `tests` next to that.
+// Usage: gradlew -I export.init.gradle -Pbloody.variant=V -Pbloody.out=FILE -Pbloody.task=bloodyExport assembleV
+// `-Pbloody.base=DIR -Pbloody.task=bloodyBase` instead makes the variant's APK without the app's own code and resources, which `bloody` then adds.
+// `-Pbloody.answer=FILE` makes all of the APK of a release, or if R8 shrinks it, and says in which folder. Otherwise it only says `debug`.
+// `-Pbloody.base=DIR -Pbloody.task=bloodyTests` says how to compile and run its unit tests, in the folder `tests` next to that.
 import groovy.json.JsonOutput
 
 def top = gradle
@@ -27,9 +27,24 @@ def wanted = props['bloody.variant']
 def cap = wanted.capitalize()
 def variants = [:]
 
-// Some build scripts look at what was asked for. Only while Gradle picks its tasks, that can be something else here.
-def asked = top.startParameter.taskNames
-gradle.taskGraph.whenReady { top.startParameter.taskNames = asked }
+// Some build scripts look at what was asked for. So that stays as it is, and only Gradle's own search for the task finds the one of ours.
+// If build scripts ask for something else, that takes the place of this, and if they ask for more, that stays. The first one here is
+// always needed. What else there is only shows once all build scripts have run.
+def instead = null
+def byGradle = false
+def request = top.startParameter.taskRequests[0]
+top.startParameter.taskRequests = [java.lang.reflect.Proxy.newProxyInstance(request.class.classLoader, [TaskExecutionRequest] as Class[]) { self, method, args ->
+    def result = method.invoke(request, args)
+    def by = instead && method.name == 'getArgs' ? Thread.currentThread().stackTrace.find { it.className.startsWith('org.gradle.') } : null
+    if (by?.className != 'org.gradle.execution.commandline.CommandLineTaskParser') return result
+    result.collectMany { it == "assemble$cap" ? instead() : [it] }
+}]
+gradle.taskGraph.whenReady { graph ->
+    if (!instead) return
+    if (!graph.hasTask(instead()[0]) || !byGradle && top.startParameter.taskNames.size() > 1) throw new GradleException("bloody: build scripts that change what was asked for aren't supported yet")
+    // Lint's check for releases only looks for mistakes, and changes nothing in the APK.
+    graph.allTasks.each { if (it.class.name.startsWith('com.android.build.gradle.internal.lint.') && it.name =~ /[lL]intVital/) it.enabled = false }
+}
 
 // Lands in the configuration cache report, so `bloody` can tell its own report from the others.
 if (System.getProperty('bloody.mark')) System.getenv(System.getProperty('bloody.mark'))
@@ -80,18 +95,22 @@ gradle.projectsEvaluated {
     def v = variants[app.path]
     def sdk = app.extensions.getByName('androidComponents').sdkComponents
 
-    // Before anything here changes what Gradle does, because it makes all of a release. Of a debug variant, this makes nothing.
+    // Gradle makes all of a release, and of a debug variant that R8 shrinks.
+    byGradle = !v.debuggable || !("dexBuilder$cap".toString() in app.tasks.names)
+    // Before anything here changes what Gradle does. Of the other variants, this makes nothing.
     if (props['bloody.answer']) {
         def answer = new File(props['bloody.answer'])
-        if (v.debuggable) {
-            top.startParameter.taskNames = [app.tasks.register('bloodyAnswer') { it.doLast { answer.text = 'debug' } }.get().path]
+        if (!byGradle) {
+            app.tasks.register('bloodyAnswer') { it.doLast { answer.text = 'debug' } }
+            instead = { [app.absoluteProjectPath('bloodyAnswer')] }
             return
         }
         if (v.outputs.size() != 1) throw new GradleException("bloody: more than one APK for a variant isn't supported yet")
-        // It only looks for mistakes, and changes nothing in the APK.
-        if ("lintVital$cap".toString() in app.tasks.names) top.startParameter.excludedTaskNames += app.absoluteProjectPath("lintVital$cap")
-        // Only the one of the app, because other modules can have a task with this name too.
-        top.startParameter.taskNames = [app.absoluteProjectPath("assemble$cap")]
+        // The other Android modules have a task with this name too, which the APK doesn't need.
+        instead = {
+            def others = root.allprojects.findAll { it != app && !it.extensions.findByName('androidComponents') && "assemble$cap".toString() in it.tasks.names }
+            ([app] + others)*.absoluteProjectPath("assemble$cap")
+        }
         // At the end, because plugins can still change the APK from Android's own task, in a folder of their own.
         gradle.buildFinished { result ->
             if (result.failure) return
@@ -100,11 +119,12 @@ gradle.projectsEvaluated {
         }
         return
     }
-    if (!v.debuggable) {
+    if (byGradle) {
         // So that the next build asks for it.
         new File(new File(props['bloody.out']).parentFile, 'release').delete()
-        throw new GradleException("bloody: $wanted is a release, which only `bloody build` and `bloody run` can make; if it became one just now, run it again")
+        throw new GradleException("bloody: $wanted is a release or uses R8, which only `bloody build` and `bloody run` can make; if it became one just now, run it again")
     }
+    if (props['bloody.task']) instead = { [app.absoluteProjectPath(props['bloody.task'])] }
     def files = root.allprojects*.buildFile + root.allprojects.collect { new File(it.projectDir, 'gradle.properties') } +
         gradle.startParameter.allInitScripts + new File(gradle.gradleUserHomeDir, 'gradle.properties') +
         ['settings.gradle.kts', 'settings.gradle', 'local.properties', 'gradle/wrapper/gradle-wrapper.properties',

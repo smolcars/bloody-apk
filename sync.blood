@@ -71,7 +71,7 @@ fn sync(at: Paths, again: bool = false) needs { std.sys.Process, std.sys.Fs, std
     let began = next_moment(at.state)?
     let setup = fingerprints(at, inputs)?
 
-    gradle(at, ["bloodyExport", "--no-configuration-cache"])?
+    gradle(at, ["-Pbloody.task=bloodyExport", "--no-configuration-cache"])?
     let model = read_model(at)?
     std.sys.Fs.write_atomic(release_path(at), std.bytes.of_str("debug"))?
     if model.unsupported.len() > 0 {
@@ -110,7 +110,7 @@ fn sync(at: Paths, again: bool = false) needs { std.sys.Process, std.sys.Fs, std
 fn read_inputs(at: Paths) -> Vec<Input> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Failed } {
     let mark = "BLOODY_${std.sys.Clock.wall().ns}"
     // Storing a configuration cache entry makes Gradle report everything its configuration depended on.
-    gradle(at, ["-Dbloody.mark=$mark", "assemble${capitalize(at.variant)}", "--dry-run", "--configuration-cache", "--configuration-cache-problems=warn", "-Dorg.gradle.configuration-cache.internal.recreate-cache=true"])?
+    gradle(at, ["-Dbloody.mark=$mark", "--dry-run", "--configuration-cache", "--configuration-cache-problems=warn", "-Dorg.gradle.configuration-cache.internal.recreate-cache=true"])?
     let inputs: Vec<Input> = []
     for line in std.text.from_utf8_lossy(std.sys.Fs.read("${model_path(at)}.inputs")?).lines() {
         let tab = line.find("\t") catch { NotFound => continue }
@@ -225,11 +225,12 @@ fn saved_inputs(text: str) -> Vec<Input> {
 }
 
 /// Runs Gradle with a build folder and a history of its own. With a shared history, this and the project's own builds would
-/// delete each other's files.
+/// delete each other's files. Always asks for the APK by its usual name, because some build scripts look at that to decide how to build or
+/// sign. The init script then runs the `bloody.task` instead.
 fn gradle(at: Paths, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, Failed } {
     let cmd = std.sys.command(std.path.join(at.project, "gradlew"))
     cmd.cwd = at.project.clone()
-    cmd.args = ["-I", std.path.join(at.jvm, "export.init.gradle"), "-Pbloody.variant=${at.variant}", "-Pbloody.out=${model_path(at)}", "-Pbloody.ksp=${ksp_out(at)}", "-Pbloody.res=${std.path.join(at.state, "res")}", "-Pbloody.build=${std.path.join(at.state, "build")}", "-Pkotlin.project.persistent.dir=${std.path.join(at.state, "build/.kotlin")}", "--project-cache-dir", std.path.join(at.state, "gradle"), "--no-configure-on-demand", "-Dorg.gradle.isolated-projects=false", "-Dorg.gradle.unsafe.isolated-projects=false", "--console=plain", "--quiet"]
+    cmd.args = ["assemble${capitalize(at.variant)}", "-I", std.path.join(at.jvm, "export.init.gradle"), "-Pbloody.variant=${at.variant}", "-Pbloody.out=${model_path(at)}", "-Pbloody.ksp=${ksp_out(at)}", "-Pbloody.res=${std.path.join(at.state, "res")}", "-Pbloody.build=${std.path.join(at.state, "build")}", "-Pkotlin.project.persistent.dir=${std.path.join(at.state, "build/.kotlin")}", "--project-cache-dir", std.path.join(at.state, "gradle"), "--no-configure-on-demand", "-Dorg.gradle.isolated-projects=false", "-Dorg.gradle.unsafe.isolated-projects=false", "--console=plain", "--quiet"]
     cmd.args.append_move(args.clone())
     let _ = std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { output } => fail Failed { message: "Gradle failed\n${output.stdout}${output.stderr}" }

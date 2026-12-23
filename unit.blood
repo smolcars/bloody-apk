@@ -12,6 +12,8 @@ fn has_tests(at: Paths) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sy
 }
 
 /// Lets Gradle say how to compile and run the unit tests, and make the files for them that come from neither compiler.
+/// shortcut: build scripts that do something else when they are asked for tests don't notice that they are, build the app a second time for
+/// that when a project needs it.
 fn make_tests(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
     let list = tests_path(at, "inputs.txt")
@@ -20,7 +22,7 @@ fn make_tests(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.s
     if !untracked.is_empty() { fail Failed { message: "Gradle couldn't tell what the setup of the tests depends on, so fix this and sync again: $untracked" } }
     let began = next_moment(at.state)?
     let key = tests_key(at)?
-    gradle(at, ["bloodyTests", "-Pbloody.base=${std.path.join(at.state, "base")}", "--no-configuration-cache"])?
+    gradle(at, ["-Pbloody.task=bloodyTests", "-Pbloody.base=${std.path.join(at.state, "base")}", "--no-configuration-cache"])?
     let unsupported = read_own(tests_path(at, "unsupported"))?
     if !unsupported.is_empty() { fail Failed { message: "these unit tests use things that aren't supported yet: $unsupported" } }
     let stamps = settled(at, tests_path(at, ""), ["inputs"], began)?

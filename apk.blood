@@ -49,8 +49,8 @@ fn settled(at: Paths, dir: str, lists: [str], began: std.time.Timestamp) -> Vec<
     move stamps
 }
 
-/// Lets Gradle make and sign the whole APK if this is a release, and otherwise returns false. Shrinking the code takes nearly all of the
-/// time, with the same tool either way.
+/// Lets Gradle make and sign the whole APK if this is a release or R8 shrinks it, and otherwise returns false. R8 takes nearly all of the
+/// time, and is the same tool either way.
 fn make_release(at: Paths) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
     let last = std.sys.Fs.read_text(release_path(at)) ?? ""
@@ -62,8 +62,7 @@ fn make_release(at: Paths) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.
     }
     let answer = std.path.join(at.state, "release.new")
     std.sys.Fs.remove(answer) ?? ()
-    // By its usual name, because some build scripts look at that to decide how to sign.
-    gradle(at, ["assemble${capitalize(at.variant)}", "-Pbloody.answer=$answer", "--no-configuration-cache"])?
+    gradle(at, ["-Pbloody.answer=$answer", "--no-configuration-cache"])?
     let said = read_own(answer)?
     if said == "debug" && last != "" { clear(at)? }
     if said != "debug" {
@@ -75,7 +74,7 @@ fn make_release(at: Paths) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.
     }
     std.sys.Fs.write_atomic(release_path(at), std.bytes.of_str(said))?
     if said == "debug" { return false }
-    std.sys.Stdio.eprintln("gradle: release, ok, but without lint's check for releases (${since(start)} ms)")
+    std.sys.Stdio.eprintln("gradle: the whole APK, ok, but without lint's check for releases (${since(start)} ms)")
     true
 }
 
@@ -110,7 +109,7 @@ fn make_base(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
     let old = if is_synced(at)? && has_base(at)? { read_own(list)? } else { "" }
     std.sys.Fs.remove(list) ?? ()
     let setup = setup_key(at)
-    gradle(at, ["bloodyBase", "-Pbloody.base=${std.path.join(at.state, "base")}", "--no-configuration-cache"]) catch {
+    gradle(at, ["-Pbloody.task=bloodyBase", "-Pbloody.base=${std.path.join(at.state, "base")}", "--no-configuration-cache"]) catch {
         Failed { message } => {
             // With a broken resource and nothing else changed, Gradle made the same files again. So the old base is still good,
             // unless Gradle got as far as replacing it, which starts with `setup`.
