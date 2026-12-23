@@ -13,6 +13,7 @@ import com.android.tools.r8.Diagnostic;
 import com.android.tools.r8.DiagnosticsHandler;
 import com.android.tools.r8.OutputMode;
 import com.android.tools.r8.ProgramResource;
+import com.android.tools.r8.errors.InterfaceDesugarMissingTypeDiagnostic;
 import com.android.tools.r8.origin.Origin;
 import com.android.tools.r8.origin.PathOrigin;
 import com.android.zipflinger.BytesSource;
@@ -91,6 +92,8 @@ import org.jetbrains.kotlin.buildtools.api.jvm.operations.JvmCompilationOperatio
 import org.objectweb.asm.AnnotationVisitor;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.FieldVisitor;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 
@@ -151,6 +154,7 @@ public final class Worker {
             else if (request.settings.containsKey("base")) ok = pack(request, out);
             else if (request.settings.containsKey("assets")) ok = join(request);
             else if (request.settings.containsKey("tests")) ok = find(request);
+            else if (request.settings.containsKey("seen")) ok = finish(kotlin, request);
             else if (request.settings.containsKey("java")) ok = (!request.settings.containsKey("aggregated") || aggregate(request, out)) && java(request, out);
             else ok = request.ksp.isEmpty() ? compile(kotlin, request, out) : generate(request, out);
         } catch (Exception | LinkageError e) {
@@ -220,6 +224,14 @@ public final class Worker {
         JvmPlatformToolchain jvm = JvmPlatformToolchain.from(kotlin);
         Files.createDirectories(r.dest);
         Files.createDirectories(r.work);
+        // Gradle doesn't run it for Java alone either.
+        if (r.sources.stream().noneMatch(s -> s.toString().matches(".*\\.kts?"))) {
+            Files.deleteIfExists(r.work.resolveSibling("own.txt"));
+            delete(r.dest);
+            delete(r.work);
+            Files.createDirectories(r.dest);
+            return true;
+        }
         // Left behind by a compile that was killed partway, or that lost a source file while it ran. Either can leave
         // classes that the compiler has no record of, so only a full compile clears them out.
         Path running = r.work.resolveSibling("running");
@@ -255,15 +267,12 @@ public final class Worker {
             Path folder = Files.createDirectories(r.work.resolveSibling("snapshots"));
             for (Path entry : r.own) {
                 if (!Files.exists(entry)) continue;
-                var op = jvm.classpathSnapshottingOperationBuilder(entry);
-                op.set(JvmClasspathSnapshottingOperation.GRANULARITY, ClassSnapshotGranularity.CLASS_MEMBER_LEVEL);
-                // The default, but Kotlin before 2.3.20 needs to be told.
-                op.set(JvmClasspathSnapshottingOperation.PARSE_INLINED_LOCAL_CLASSES, true);
-                Path file = folder.resolve("new");
-                session.executeOperation(op.build()).saveSnapshot(file.toFile());
+                // Other modules bring theirs along.
+                Path file = Path.of(entry + ".snap");
+                if (!Files.exists(file)) snapshot(jvm, session, entry, file = folder.resolve("new"));
                 // Kotlin before 2.4 remembers what was in a file with this name, and doesn't look again. So new contents need a new name.
                 Path named = folder.resolve(hash(Files.readAllBytes(file)));
-                Files.move(file, named, StandardCopyOption.REPLACE_EXISTING);
+                Files.copy(file, named, StandardCopyOption.REPLACE_EXISTING);
                 snapshots.add(named);
             }
             for (String name : files(folder).keySet()) if (!snapshots.contains(folder.resolve(name))) Files.delete(folder.resolve(name));
@@ -292,6 +301,15 @@ public final class Worker {
         return names.stream().anyMatch(name -> Stream.of(name.split("\\.")).allMatch(code::contains));
     }
 
+    /** Notes what other Kotlin code can see of the classes in a folder or jar. */
+    static void snapshot(JvmPlatformToolchain jvm, KotlinToolchains.BuildSession session, Path entry, Path file) throws Exception {
+        var op = jvm.classpathSnapshottingOperationBuilder(entry);
+        op.set(JvmClasspathSnapshottingOperation.GRANULARITY, ClassSnapshotGranularity.CLASS_MEMBER_LEVEL);
+        // The default, but Kotlin before 2.3.20 needs to be told.
+        op.set(JvmClasspathSnapshottingOperation.PARSE_INLINED_LOCAL_CLASSES, true);
+        session.executeOperation(op.build()).saveSnapshot(file.toFile());
+    }
+
     /** Whether Kotlin made this class for functions, properties and other names that a file has outside of its classes. */
     static boolean isLoose(byte[] type) {
         int[] kind = {1};
@@ -304,6 +322,87 @@ public final class Worker {
         }, ClassReader.SKIP_CODE);
         // 1 is a normal class and 3 a helper that no code can name.
         return kind[0] != 1 && kind[0] != 3;
+    }
+
+    /**
+     * Puts the classes and files of a module together in {@code dest}, changed by the module's plugins, and a hash of what other code
+     * can see of them in the file {@code seen}. That is what Kotlin's own incremental compiler goes by, which knows about functions that
+     * are copied to where they are used, and everything in the class files that isn't inside of a method.
+     */
+    static boolean finish(KotlinToolchains kotlin, Request r) throws Exception {
+        Map<String, Callable<byte[]>> files = new TreeMap<>();
+        for (String entry : r.settings.get("classes")) {
+            for (var file : files(Path.of(entry)).entrySet()) {
+                if (files.put(file.getKey(), file.getValue()) != null) throw new IOException("the module has two files " + file.getKey());
+            }
+        }
+        // Nothing is compiled with the classes that a module has in the APK.
+        Path seen = r.setting("seen").isEmpty() ? null : Path.of(r.setting("seen")), snap = Path.of(r.dest + ".snap");
+        if (seen != null) Files.deleteIfExists(seen);
+        if (r.settings.containsKey("visitor")) {
+            Map<String, Callable<byte[]>> classes = new TreeMap<>(files);
+            classes.keySet().removeIf(name -> !name.endsWith(".class"));
+            files.putAll(change(r, classes, r.settings.get("classes"), Files.createDirectories(r.work)));
+        }
+        for (String old : files(r.dest).keySet()) if (!files.containsKey(old)) Files.delete(r.dest.resolve(old));
+        Files.createDirectories(r.dest);
+        List<byte[]> all = new ArrayList<>(), getters = new ArrayList<>();
+        for (var file : files.entrySet()) {
+            byte[] bytes = file.getValue().call();
+            Path to = r.dest.resolve(file.getKey());
+            Files.createDirectories(to.getParent());
+            Files.write(to, bytes);
+            boolean isClass = file.getKey().endsWith(".class");
+            all.add(isClass ? outline(bytes, "") : (file.getKey() + hash(bytes)).getBytes(StandardCharsets.UTF_8));
+            // In Kotlin, `getName()` of a Java class is also `name`, and Kotlin doesn't notice when that changes.
+            if (isClass && !new String(bytes, StandardCharsets.ISO_8859_1).contains("Lkotlin/Metadata;")) getters.add(outline(bytes, "(get|set|is)[^a-z].*"));
+        }
+        if (seen == null) return true;
+        try (KotlinToolchains.BuildSession session = kotlin.createBuildSession()) {
+            snapshot(JvmPlatformToolchain.from(kotlin), session, r.dest, snap);
+        }
+        all.add(Files.readAllBytes(snap));
+        write(Path.of(r.dest + ".getters"), hash(getters.toArray(byte[][]::new)).getBytes(StandardCharsets.UTF_8));
+        write(seen, hash(all.toArray(byte[][]::new)).getBytes(StandardCharsets.UTF_8));
+        return true;
+    }
+
+    /** What plugins such as Hilt's make of these classes, for the ones that they change. */
+    @SuppressWarnings("unchecked")
+    static Map<String, Callable<byte[]>> change(Request plugins, Map<String, Callable<byte[]>> classes, List<String> folders, Path work) throws Exception {
+        Path temporary = Files.createTempDirectory(work, "changes");
+        var changed = (Map<String, byte[]>) own(plugins, temporary).getMethod("change", Map.class, Map.class, List.class, Path.class)
+            .invoke(null, plugins.settings, classes, folders.stream().map(File::new).toList(), temporary);
+        delete(temporary);
+        Map<String, Callable<byte[]>> all = new HashMap<>();
+        changed.forEach((name, bytes) -> all.put(name, () -> bytes));
+        return all;
+    }
+
+    /**
+     * A class without what is inside of its methods, the private methods that Kotlin makes of that, and its place in a file. It has the other
+     * private members, because code generators look at their annotations. Empty for one that has no name. With {@code only}, just the methods
+     * with such names that aren't private.
+     */
+    static byte[] outline(byte[] type, String only) {
+        ClassWriter out = new ClassWriter(0);
+        boolean[] named = {true};
+        new ClassReader(type).accept(new ClassVisitor(Opcodes.ASM9, out) {
+            @Override public void visitSource(String file, String more) {}
+            @Override public void visitOuterClass(String owner, String method, String type) { named[0] = false; }
+            // Kotlin's note for debuggers, with the number of lines in the file.
+            @Override public AnnotationVisitor visitAnnotation(String name, boolean visible) {
+                return name.equals("Lkotlin/jvm/internal/SourceDebugExtension;") ? null : super.visitAnnotation(name, visible);
+            }
+            @Override public FieldVisitor visitField(int access, String name, String type, String signature, Object value) {
+                return !only.isEmpty() ? null : super.visitField(access, name, type, signature, value);
+            }
+            @Override public MethodVisitor visitMethod(int access, String name, String type, String signature, String[] exceptions) {
+                boolean isPrivate = (access & Opcodes.ACC_PRIVATE) != 0;
+                return isPrivate && name.contains("$") || !only.isEmpty() && (isPrivate || !name.matches(only)) ? null : super.visitMethod(access, name, type, signature, exceptions);
+            }
+        }, ClassReader.SKIP_CODE);
+        return named[0] ? out.toByteArray() : new byte[0];
     }
 
     /** Adds the app's resources to its assets, for tests with Robolectric. */
@@ -326,9 +425,10 @@ public final class Worker {
             delete(folder);
             Files.createDirectories(folder);
         }
-        List<File> found = new ArrayList<>(), all = new ArrayList<>();
-        for (String entry : r.settings.get("classes")) {
-            all.add(new File(entry));
+        List<File> found = new ArrayList<>(), all = r.settings.get("classes").stream().map(File::new).toList();
+        // Hilt itself only looks into jars, not into the folders of the other modules.
+        List<String> modules = r.settings.get("aggregated").stream().filter(entry -> Files.isDirectory(Path.of(entry))).toList();
+        for (String entry : Stream.concat(modules.stream(), r.settings.get("classes").stream()).toList()) {
             for (String name : files(Path.of(entry)).keySet()) {
                 // The names of the packages in which Hilt notes what it found.
                 if (name.matches("(.*/)?(codegen|hilt_aggregated_deps)/[^/]*\\.class")) found.add(new File(entry, name));
@@ -369,6 +469,8 @@ public final class Worker {
         if (full) delete(r.work);
         // KSP puts back what is still good from its own copies.
         delete(r.dest);
+        // Gradle doesn't run it for a module without code either. The next run is a full one.
+        if (r.sources.isEmpty()) return Files.createDirectories(r.dest) != null;
 
         if (!r.ksp.equals(kspJars)) {
             kspLoader = new URLClassLoader(urls(r.ksp), ClassLoader.getPlatformClassLoader());
@@ -376,7 +478,7 @@ public final class Worker {
         }
         Class<?> builderType = kspLoader.loadClass("com.google.devtools.ksp.processing.KSPJvmConfig$Builder");
         Object builder = builderType.getConstructor().newInstance();
-        r.settings.put("SourceRoots", List.of());
+        r.settings.putIfAbsent("SourceRoots", List.of());
         r.settings.put("CachesDir", List.of(r.work.toString()));
         r.settings.put("OutputBaseDir", List.of(r.dest.toString()));
         for (String kind : List.of("Kotlin", "Java", "Class", "Resource")) {
@@ -510,26 +612,24 @@ public final class Worker {
         List<PathMatcher> excludes = r.settings.getOrDefault("exclude", List.of()).stream()
             .map(e -> FileSystems.getDefault().getPathMatcher("glob:" + (e.startsWith("/") || e.startsWith("*") ? e : "/" + e))).toList();
         Map<String, Callable<byte[]>> classes = new TreeMap<>(), others = new TreeMap<>();
-        for (String entry : r.settings.get("classes")) {
-            for (var file : files(Path.of(entry)).entrySet()) {
-                String name = file.getKey();
-                boolean isClass = name.endsWith(".class");
-                if (!isClass && excludes.stream().anyMatch(e -> e.matches(Path.of("/" + name)))) continue;
-                if ((isClass ? classes : others).put(name, file.getValue()) != null) throw new IOException("the app has two files " + name);
-            }
-        }
+        Set<String> twice = new TreeSet<>();
+        for (String entry : r.settings.get("classes")) add(classes, others, twice, excludes, entry);
 
         // Everything in `work` is named after the hash of what it was made from, so nothing there can be out of date.
         Files.createDirectories(r.work);
         if (r.settings.containsKey("changes")) {
             Request plugins = Request.read(new BufferedReader(new StringReader(Files.readString(Path.of(r.setting("changes"))) + "go\n")));
             plugins.settings.put("code", r.settings.get("code"));
-            Path temporary = Files.createTempDirectory(r.work, "changes");
-            @SuppressWarnings("unchecked")
-            var changed = (Map<String, byte[]>) own(plugins, temporary).getMethod("change", Map.class, Map.class, List.class, Path.class)
-                .invoke(null, plugins.settings, classes, r.settings.get("classes").stream().map(File::new).toList(), temporary);
-            delete(temporary);
-            changed.forEach((name, bytes) -> classes.put(name, () -> bytes));
+            classes.putAll(change(plugins, classes, r.settings.get("classes"), r.work));
+        }
+        // Those of the other modules are finished.
+        for (String entry : r.settings.getOrDefault("module", List.of())) add(classes, others, twice, excludes, entry);
+        for (String name : ZipArchive.listEntries(Path.of(r.setting("base"))).keySet()) if (others.containsKey(name)) twice.add(name);
+        if (!twice.isEmpty()) {
+            out.write("more than one part of the app has these files: " + String.join(", ", twice) + "\n");
+            // Gradle has rules for them, such as putting lists of services together. So it gets to make the modules that have one.
+            if (r.settings.containsKey("module")) write(Path.of(r.setting("clash")), String.join(", ", twice).getBytes(StandardCharsets.UTF_8));
+            return false;
         }
         List<String> coverage = r.settings.getOrDefault("coverage", List.of());
         byte[] settings = (r.setting("worker") + " " + r.setting("min") + " " + r.setting("modeling") + " " + r.setting("libraries") + coverage).getBytes(StandardCharsets.UTF_8);
@@ -618,6 +718,17 @@ public final class Worker {
             }
         }
         return true;
+    }
+
+    static void add(Map<String, Callable<byte[]>> classes, Map<String, Callable<byte[]>> others, Set<String> twice, List<PathMatcher> excludes, String entry) throws IOException {
+        for (var file : files(Path.of(entry)).entrySet()) {
+            String name = file.getKey();
+            boolean isClass = name.endsWith(".class");
+            if (!isClass && excludes.stream().anyMatch(e -> e.matches(Path.of("/" + name)))) continue;
+            if ((isClass ? classes : others).put(name, file.getValue()) == null) continue;
+            if (isClass) throw new IOException("the app has two files " + name);
+            twice.add(name);
+        }
     }
 
     /** What the Android tools use for the key they make on every computer. */
@@ -800,7 +911,8 @@ public final class Worker {
     static DiagnosticsHandler messages(BufferedWriter out) {
         return new DiagnosticsHandler() {
             @Override public void error(Diagnostic d) { print("e: ", d); }
-            @Override public void warning(Diagnostic d) { print("w: ", d); }
+            // Gradle doesn't show either that D8 wasn't given the libraries, which it only needs for Android versions before 7.
+            @Override public void warning(Diagnostic d) { if (!(d instanceof InterfaceDesugarMissingTypeDiagnostic)) print("w: ", d); }
             @Override public void info(Diagnostic d) {}
 
             void print(String kind, Diagnostic d) {

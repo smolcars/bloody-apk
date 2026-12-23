@@ -68,13 +68,9 @@ fn check(at: Paths, names: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, st
         let worker = Worker.of(at, model)?
         let setup = read_own(tests_path(at, "setup"))?
         let app = tested_classes(at, model)?
-        let own = Model {
-            kotlin_args: values(setup, "arg", app), classpath: values(setup, "compile", app), kotlin_dirs: values(setup, "dir", [])
-            java_args: values(setup, "javaarg", app), java_classpath: values(setup, "javapath", app)
-            java_dirs: values(setup, "javadir", []), compiler_inputs: values(setup, "read", []), ksp: [], ..model.clone()
-        }
-        let known = app.clone()
-        known.push(res_path(at, "R.jar"))
+        let own = Model.of(setup, app.clone(), model)
+        let known = known_in(own.classpath)
+        known.append_move(app)
         let began = std.sys.Clock.wall()
         let step = kotlin_step(tests, own, worker, known, began)?
         // Kotlin doesn't notice when a class in the tests gets another getter from a Java class of the app.

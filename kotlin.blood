@@ -212,6 +212,11 @@ fn inside(dir: str, root: str, logic: bool) -> Vec<str> needs { std.sys.Fs } fai
 fn classpath_key(entries: [str], logic: bool = false) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = ""
     for root in entries {
+        // Another module's classes, of which only what other code can see matters.
+        if root.contains("/modules/") && root.ends_with("/out") && (try std.sys.Fs.read_text("$root.seen")).ok() is .Some(seen) {
+            text.push("$root $seen\n")
+            continue
+        }
         let todo: Vec<str> = [root.clone()]
         while (try todo.pop()).ok() is .Some(path) {
             if !is_there(path) { continue }
@@ -346,6 +351,18 @@ fn ksp_step(at: Paths, model: Model, worker: Worker, began: std.time.Timestamp) 
     Step { name: "ksp", out: ksp_out(at), args, classpath: classpath_key([own])?, lines, dirs, reads: model.compiler_inputs.clone(), began, shapes: true }
 }
 
+/// Generates and compiles the code of the app or of another module. `Failed` when it has errors, which are already printed.
+fn compile_code(at: Paths, model: Model, worker: Worker) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
+    let ksp = if model.ksp.len() > 0 { ksp_step(at, model, worker, std.sys.Clock.wall())?.run(at, worker)? } else { Outcome.Unchanged }
+    if ksp is .Failed { return .Failed }
+    let began = std.sys.Clock.wall()
+    let kotlin = kotlin_step(at, model, worker, known_in(model.classpath), began)?.run(at, worker)?
+    if kotlin is .Failed { return .Failed }
+    let java = compile_java(at, model, worker, began)?
+    if java is .Failed { return .Failed }
+    if ksp is .Unchanged && kotlin is .Unchanged && java is .Unchanged { .Unchanged } else { .Changed }
+}
+
 /// Kotlin only gets to compare the parts of the classpath in `known`; a change to any other recompiles everything.
 fn kotlin_step(at: Paths, model: Model, worker: Worker, known: Vec<str>, began: std.time.Timestamp) -> Step needs { std.sys.Fs } fails { std.sys.IoError } {
     let lines = ["arg\t$a" for a in model.kotlin_args]
@@ -358,6 +375,7 @@ fn kotlin_step(at: Paths, model: Model, worker: Worker, known: Vec<str>, began: 
     let own = [p.clone() for p in present if known.contains(p)]
     let libraries = [p.clone() for p in present if !own.contains(p)]
     for p in own { lines.push("own\t$p") }
+    let getters = std.text.join([std.sys.Fs.read_text("$p.getters") ?? "" for p in own], "\n")
     let dirs = model.kotlin_dirs.clone()
     if model.ksp.len() > 0 {
         dirs.push(std.path.join(ksp_out(at), "kotlin"))
@@ -366,7 +384,7 @@ fn kotlin_step(at: Paths, model: Model, worker: Worker, known: Vec<str>, began: 
     Step {
         name: "kotlin"
         out: std.path.join(at.state, "kotlin/classes")
-        args: hash_of("${at.project}\n${worker.key}\n${content_key(model.compiler_inputs)?}\n${classpath_key(libraries)?}\n${std.text.join(model.kotlin_args, "\n")}")
+        args: hash_of("${at.project}\n${worker.key}\n${content_key(model.compiler_inputs)?}\n${classpath_key(libraries)?}\n$getters\n${std.text.join(model.kotlin_args, "\n")}")
         classpath: classpath_key(own)?
         lines
         dirs
@@ -383,7 +401,10 @@ fn build(at: Paths, apk: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.
     if done is .Failed { return false }
     if apk {
         let model = read_model(at)?
-        if !pack(at, model, Worker.of(at, model)?)? { return false }
+        if !pack(at, model, Worker.of(at, model)?)? {
+            if !is_there(clash_path(at)) || modules(at)?.is_empty() { return false }
+            return build(at, apk)?
+        }
         std.sys.Stdio.eprintln("${apk_path(at)} (${since(start)} ms)")
     } else if done is .Unchanged {
         std.sys.Stdio.eprintln("kotlin: up to date (${since(start)} ms)")
@@ -402,16 +423,13 @@ fn compile(at: Paths) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio,
         let worker = Worker.of(at, model)?
         // `R` comes with them. When this fails, Gradle knows better why, or manages.
         if !has_resources(at)? && !make_resources(at, worker, hash_of(read_own(base_path(at, "inputs.txt"))?), false)? { make_base(at)? }
-        let ksp = if model.ksp.len() > 0 { ksp_step(at, model, worker, std.sys.Clock.wall())?.run(at, worker)? } else { Outcome.Unchanged }
-        if ksp is .Failed { return .Failed }
-        let began = std.sys.Clock.wall()
-        let kotlin = kotlin_step(at, model, worker, [res_path(at, "compile-R.jar")], began)?.run(at, worker)?
-        if kotlin is .Failed { return .Failed }
-        let java = compile_java(at, model, worker, began)?
-        if java is .Failed { return .Failed }
+        let others = compile_modules(at, model, worker)?
+        if others is .Failed { return .Failed }
+        let code = compile_code(at, model, worker)?
+        if code is .Failed { return .Failed }
         let hilt = compile_hilt(at, model, worker)?
         if hilt is .Failed { return .Failed }
-        if ksp is .Unchanged && kotlin is .Unchanged && java is .Unchanged && hilt is .Unchanged {
+        if others is .Unchanged && code is .Unchanged && hilt is .Unchanged {
             // Resources edited just now may belong with the code that was just compiled.
             if is_synced(at)? && has_base(at)? && has_resources(at)? { break }
         } else {

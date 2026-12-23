@@ -30,7 +30,7 @@ stops and tells you why, so you never get a wrong build.
 | Build the resources: texts, layouts, images | ✅ Works, but Gradle still does it for some apps, such as those with data binding or navigation graphs, and for layouts in apps with view binding |
 | Run unit tests | ✅ Works with JUnit 4 and Robolectric, but not yet in apps with Hilt or other plugins that change compiled classes |
 | Manifest | Gradle still does this |
-| Apps with more than one module | Works, but Gradle builds all modules other than the app itself, and an edit there recompiles the whole app |
+| Apps with more than one module | ✅ Works, but Gradle still compiles the other modules if one of them has no Kotlin or does something unusual, and it still builds their resources |
 | Java annotation processors with kapt | Not started |
 | C and C++ code | Not started |
 | Release builds | Not started |
@@ -84,6 +84,8 @@ bloody keeps its files in your project's `.gradle/bloody` folder and in `~/.bloo
 - `sync.blood` asks Gradle for the setup, using `jvm/export.init.gradle`, and remembers everything that setup depends on.
 - `kotlin.blood` works out which source files changed.
 - `shape.blood` ignores edits inside functions when it decides whether KSP has to run, because KSP can't see those.
+- `module.blood` does all of that for the app's other modules first. An edit inside a function there doesn't recompile anything
+  that uses the module.
 - `java.blood` compiles the Java, and `hilt.blood` does the work of Hilt's Gradle plugin with that plugin's own code.
 - `apk.blood` lets Gradle make an APK without your code and resources whenever something else in it changes, such as the
   manifest, and adds the code and resources to it.

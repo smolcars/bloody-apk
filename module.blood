@@ -1,0 +1,85 @@
+namespace bloody
+
+/// The project's other modules whose code `bloody` compiles itself, each after the ones that it uses. Gradle compiles the others.
+fn modules(at: Paths) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    [l.clone() for l in read_own(base_path(at, "modules"))?.lines()]
+}
+
+/// A module has the same steps as the app, in a folder of its own.
+fn module_paths(at: Paths, name: str) -> Paths { Paths { state: std.path.join(at.state, "modules/$name"), ..at.clone() } }
+
+/// The parts of a class path that Kotlin gets to compare: the modules that `bloody` compiles, and the names of resources.
+fn known_in(path: [str]) -> Vec<str> {
+    let ends: Vec<str> = ["/out", "/R.jar", "/compile-R.jar"]
+    [p.clone() for p in path if p.contains("/.gradle/bloody/") && ends.any { e => p.ends_with(e) }]
+}
+
+/// What Gradle said about compiling the code in `setup`, with the app's own classes in place of `@app`.
+fn Model.of(setup: str, app: Vec<str>, project: Model) -> Model {
+    Model {
+        kotlin_args: values(setup, "arg", app.clone()), classpath: values(setup, "compile", app.clone()), kotlin_dirs: values(setup, "dir", [])
+        java_args: values(setup, "javaarg", app.clone()), java_classpath: values(setup, "javapath", app)
+        java_dirs: values(setup, "javadir", []), compiler_inputs: values(setup, "read", []), ksp: values(setup, "ksp", []), ..project.clone()
+    }
+}
+
+/// Compiles the other modules.
+fn compile_modules(at: Paths, model: Model, worker: Worker) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
+    let done = Outcome.Unchanged
+    for name in modules(at)? {
+        let setup = read_own(base_path(at, "code/$name"))?
+        let there = module_paths(at, name)
+        match compile_code(there, Model.of(setup, [], model), worker)? {
+            .Failed => return .Failed
+            .Changed => done = .Changed
+            .Unchanged => {}
+        }
+        match finish_module(there, Model.of(setup, [], model), setup, worker)? {
+            .Failed => return .Failed
+            .Changed => done = .Changed
+            .Unchanged => {}
+        }
+    }
+    done
+}
+
+/// Puts a module's classes and generated files together in the folder `out`, the way plugins such as Hilt's want them, and notes in
+/// `out.seen` and `out.getters` what other code can see of them. Plugins of the app that change all code in it only do that on the way to the APK, so what
+/// they make has a folder of its own.
+fn finish_module(at: Paths, model: Model, setup: str, worker: Worker) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
+    let changes = values(setup, "change", [])
+    let changes_of_app = values(setup, "packed", [])
+    let known = "\tset\thierarchy="
+    let around = [l[(l.find("=") ?? 0) + 1..].clone() for l in setup.lines() if l.contains(known)]
+    // Without Java's key, its classes may be from either version of a file, and the next round makes them again.
+    let java = std.sys.Fs.read_text(java_key_path(at)) ?? ""
+    let parts = [std.sys.Fs.read_text(std.path.join(at.state, "$step/state.txt")) ?? "" for step in ["ksp", "kotlin"]]
+    let made = app_classes(at, model)
+    let key = hash_of("${worker.key}\n${std.text.join(made, "\n")}\n$java\n${std.text.join(parts, "\n")}\n${classpath_key(around)?}\n${std.text.join(changes, "\n")}\n\n${std.text.join(changes_of_app, "\n")}")
+    let key_path = std.path.join(at.state, "out.key")
+    let out = std.path.join(at.state, "out")
+    if (std.sys.Fs.read_text(key_path) ?? "") == key { return .Unchanged }
+
+    std.sys.Fs.remove(key_path) ?? ()
+    if !ask_to_finish(at, worker, made, changes, out, "$out.seen")? { return .Failed }
+    if changes_of_app.len() > 0 && !ask_to_finish(at, worker, [out], changes_of_app, packed_path(at), "")? { return .Failed }
+    if !java.is_empty() { std.sys.Fs.write_atomic(key_path, std.bytes.of_str(key))? }
+    .Changed
+}
+
+fn packed_path(at: Paths) -> str { std.path.join(at.state, "packed") }
+
+fn ask_to_finish(at: Paths, worker: Worker, classes: Vec<str>, changes: Vec<str>, dest: str, seen: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
+    let request = std.bytes.Bytes.new()
+    line(mut request, "set", "seen=$seen")
+    line(mut request, "dest", dest)
+    line(mut request, "work", std.path.join(at.state, "changes"))
+    for c in classes { line(mut request, "set", "classes=$c") }
+    if changes.len() > 0 { line(mut request, "set", "code=${std.path.join(at.jvm, "Transform.java")}") }
+    for l in changes {
+        request.push_str(l)
+        request.push_byte('\n')
+    }
+    request.push_str("go\n")
+    worker.ask(request)?
+}

@@ -49,7 +49,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, s
     std.sys.Fs.with_lock(std.path.join(at.state, "lock"), .Exclusive) {
         if args[0] == "sync" {
             // Asked for when something changed that can't be tracked, which may be in here too.
-            for list in [base_path(at, "inputs.txt"), tests_path(at, "inputs.txt")] { std.sys.Fs.remove(list) ?? () }
+            for list in [base_path(at, "inputs.txt"), tests_path(at, "inputs.txt"), clash_path(at)] { std.sys.Fs.remove(list) ?? () }
             sync(at)?
         } else if args[0] == "test" {
             if !check(at, [a.clone() for a in args[3..]])? { return 1 }

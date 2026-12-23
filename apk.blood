@@ -8,6 +8,9 @@ fn res_path(at: Paths, name: str) -> str { std.path.join(at.state, "res/$name") 
 
 fn apk_path(at: Paths) -> str { std.path.join(at.state, "app.apk") }
 
+/// The names of files because of which Gradle has to compile the other modules, until the next `bloody sync`.
+fn clash_path(at: Paths) -> str { std.path.join(at.state, "clash") }
+
 /// The setup that a base APK belongs to. What Gradle made of the inputs counts too, because `1.+` can become another version.
 /// So does the code that makes the resources, because it is only trusted after its result was compared with Gradle's.
 fn setup_key(at: Paths) -> str needs { std.sys.Fs } {
@@ -69,6 +72,8 @@ fn make_base(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
     std.sys.Stdio.eprintln("gradle: resources, manifest and libraries, ok (${since(start)} ms)")
 
     let base = "$setup\n${stamps[0]}"
+    let not_ours = read_own(base_path(at, "not_ours"))?
+    if !not_ours.is_empty() { std.sys.Stdio.eprintln("modules: Gradle has to compile them all, because of $not_ours") }
     let slow = read_own(base_path(at, "slow"))?
     if !slow.is_empty() {
         std.sys.Stdio.eprintln("resources: Gradle has to make them every time, because of $slow")
@@ -115,7 +120,7 @@ fn make_resources(at: Paths, worker: Worker, base: str, check: bool) -> bool nee
     true
 }
 
-/// The folders with what is compiled and generated from the app's own code.
+/// The folders with what is compiled and generated from the code of the app, or of a module.
 fn app_classes(at: Paths, model: Model) -> Vec<str> {
     let out: Vec<str> = [std.path.join(at.state, "kotlin/classes"), java_out(at), hilt_out(at)]
     if model.ksp.len() > 0 { for kind in ["classes", "resources"] { out.push("${ksp_out(at)}/$kind") } }
@@ -133,7 +138,8 @@ fn pack(at: Paths, model: Model, worker: Worker) -> bool needs { std.sys.Fs, std
     let kinds = ["set\tboot=", "set\tlibrary=", "set\tdesugar="]
     let around = [l[(l.find("=") ?? 0) + 1..].clone() for l in setup.lines() if kinds.any { k => l.starts_with(k) }]
     let libraries = classpath_key(around)?
-    let key = hash_of("${worker.key}\n$libraries\n$kotlin\n$ksp\n${read_own(base_path(at, "inputs.txt"))?}\n${std.sys.Fs.read_text(res_path(at, "inputs.txt")) ?? ""}\n${read_own(java_key_path(at))?}\n${std.sys.Fs.read_text(hilt_key_path(at)) ?? ""}")
+    let others = std.text.join([read_own(std.path.join(module_paths(at, m).state, "out.key"))? for m in modules(at)?], "\n")
+    let key = hash_of("${worker.key}\n$libraries\n$others\n$kotlin\n$ksp\n${read_own(base_path(at, "inputs.txt"))?}\n${std.sys.Fs.read_text(res_path(at, "inputs.txt")) ?? ""}\n${read_own(java_key_path(at))?}\n${std.sys.Fs.read_text(hilt_key_path(at)) ?? ""}")
     let key_path = std.path.join(at.state, "app.key")
     if is_there(apk_path(at)) && (std.sys.Fs.read_text(key_path) ?? "") == key { return true }
 
@@ -143,6 +149,7 @@ fn pack(at: Paths, model: Model, worker: Worker) -> bool needs { std.sys.Fs, std
     line(mut request, "work", std.path.join(at.state, "dex"))
     line(mut request, "set", "worker=${worker.key}")
     line(mut request, "set", "libraries=$libraries")
+    line(mut request, "set", "clash=${clash_path(at)}")
     request.push_str(setup)
     for d in app_classes(at, model) { line(mut request, "set", "classes=$d") }
     if !read_own(base_path(at, "changes"))?.is_empty() {

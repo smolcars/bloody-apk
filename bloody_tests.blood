@@ -296,6 +296,11 @@ test "a sync goes stale when a file, variable or missing file changes" {
         std.sys.write_text("/j/export.init.gradle", "newer script")?
         assert !is_synced(at)?
         std.sys.write_text("/j/export.init.gradle", "script")?
+        // From then on Gradle compiles the modules, so its answers are others.
+        std.sys.write_text(clash_path(at), "META-INF/services/x.Svc")?
+        assert !is_synced(at)?
+        std.sys.Fs.remove(clash_path(at))?
+        assert is_synced(at)?
         assert !text.contains("secret")
 
         std.sys.write_text("/p/build.gradle.kts", "two")?
@@ -443,6 +448,22 @@ test "the setup of the tests gets the app's own classes filled in" {
     assert values(setup, "arg", app.clone()) == ["-Xfriend-paths=/kotlin,/java,/x", "-Amail=a@app.org"]
     assert values(setup, "compile", app.clone()) == ["/kotlin", "/java", "/lib.jar"]
     assert values(setup, "java", app).is_empty()
+}
+
+test "of another module only counts what other code can see" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let at = module_paths(Paths { project: "/p", variant: "debug", state: "/p/.gradle/bloody/s", home: "/h", jvm: "/j" }, "project-1a")
+        let out = std.path.join(at.state, "out")
+        std.sys.Fs.make_dir_all(out)?
+        std.sys.write_text("$out/A.class", "one")?
+        std.sys.write_text("$out.seen", "A")?
+        let key = classpath_key([out.clone()])?
+        std.sys.write_text("$out/A.class", "another")?
+        assert classpath_key([out.clone()])? == key
+        std.sys.write_text("$out.seen", "B")?
+        assert classpath_key([out.clone()])? != key
+        assert known_in([out.clone(), "/x/lib.jar", "/x/out", "/p/.gradle/bloody/s/res/compile-R.jar"]) == [out, "/p/.gradle/bloody/s/res/compile-R.jar"]
+    }
 }
 
 test "a folder counts as filled with its first file" {
