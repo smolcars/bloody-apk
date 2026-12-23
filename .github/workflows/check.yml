@@ -1,0 +1,30 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # GitHub's own runners cost nothing for public repos.
+    runs-on: macos-latest
+    timeout-minutes: 10
+    env:
+      BLOOD: blood-0.0.19-macos-arm64.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.19/$BLOOD"
+          echo "7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128  $BLOOD" | shasum -a 256 -c
+          mkdir blood && tar xzf "$BLOOD" -C blood
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood test
+      - run: blood build -o bloody
