@@ -252,16 +252,21 @@ public final class Worker {
         Files.writeString(running, "");
         try (KotlinToolchains.BuildSession session = kotlin.createBuildSession()) {
             List<Path> snapshots = new ArrayList<>();
+            Path folder = Files.createDirectories(r.work.resolveSibling("snapshots"));
             for (Path entry : r.own) {
                 if (!Files.exists(entry)) continue;
                 var op = jvm.classpathSnapshottingOperationBuilder(entry);
                 op.set(JvmClasspathSnapshottingOperation.GRANULARITY, ClassSnapshotGranularity.CLASS_MEMBER_LEVEL);
                 // The default, but Kotlin before 2.3.20 needs to be told.
                 op.set(JvmClasspathSnapshottingOperation.PARSE_INLINED_LOCAL_CLASSES, true);
-                Path file = r.work.resolveSibling("R" + snapshots.size() + ".snap");
+                Path file = folder.resolve("new");
                 session.executeOperation(op.build()).saveSnapshot(file.toFile());
-                snapshots.add(file);
+                // Kotlin before 2.4 remembers what was in a file with this name, and doesn't look again. So new contents need a new name.
+                Path named = folder.resolve(hash(Files.readAllBytes(file)));
+                Files.move(file, named, StandardCopyOption.REPLACE_EXISTING);
+                snapshots.add(named);
             }
+            for (String name : files(folder).keySet()) if (!snapshots.contains(folder.resolve(name))) Files.delete(folder.resolve(name));
 
             JvmCompilationOperation.Builder op = jvm.jvmCompilationOperationBuilder(r.sources, r.dest);
             op.getCompilerArguments().applyArgumentStrings(r.args);
