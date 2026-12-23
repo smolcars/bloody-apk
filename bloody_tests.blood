@@ -62,10 +62,14 @@ test "an edit made and undone while compiling still counts as a change" {
         std.sys.write_text("s/B.kt", "same")?
         let compiled = state(scan(["s"], [], false)?)
         std.sys.write_text("s/A.kt", "longer")?
-        compiled.doubt_edited()
+        std.sys.write_text("s/New.kt", "gone before the next build")?
+        compiled.doubt_edited(scan(["s"], compiled.sources, false)?)
         std.sys.write_text("s/A.kt", "one")?
+        std.sys.Fs.remove("s/New.kt")?
         let again = scan(["s"], compiled.sources, false)?
-        assert Changes.between(compiled.sources, again).modified == ["s/A.kt"]
+        let changes = Changes.between(compiled.sources, again)
+        assert changes.modified == ["s/A.kt"]
+        assert changes.removed == ["s/New.kt"]
         assert Changes.between(again, scan(["s"], again, false)?).modified.len() == 0
     }
 }

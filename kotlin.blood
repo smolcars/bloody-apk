@@ -75,14 +75,20 @@ fn State.pending(old: State, now: State, changes: Changes) -> State {
     }
 }
 
-/// Marks files that were touched while the compiler ran, because it may have read either version.
-fn State.doubt_edited(mut s: State) needs { std.sys.Fs } {
+/// Marks files that were touched or made while the worker ran, because it may have read either version. `after` is what is
+/// there now. KSP looks through the folders itself, so it can even have read a file that wasn't there before.
+fn State.doubt_edited(mut s: State, after: [Source]) {
+    let stamps: Map<str, str> = []
+    for f in after { stamps.insert(f.path.clone(), f.stamp.clone()) }
     for f in mut s.sources {
-        if (file_stamp(f.path) ?? "") != f.stamp {
+        if (stamps.remove(f.path) ?? "") != f.stamp {
             // The stamp too, or the old one coming back would bring the unknown hash with it.
             f.stamp = UNKNOWN.clone()
             f.hash = UNKNOWN.clone()
         }
+    }
+    for f in after {
+        if stamps.contains(f.path) { s.sources.push(Source { path: f.path.clone(), stamp: UNKNOWN.clone(), hash: UNKNOWN.clone() }) }
     }
 }
 
@@ -204,7 +210,7 @@ fn Step.run(s: Step, at: Paths, worker: Worker) -> Outcome needs { std.sys.Fs, s
 
     let ok = worker.ask(request)?
     if ok {
-        now.doubt_edited()
+        now.doubt_edited(scan(s.dirs, now.sources, s.shapes)?)
         now.save(state_path)?
     }
     let what = if full { "everything" } else { "${changes.modified.len()} changed, ${changes.removed.len()} removed" }

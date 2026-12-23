@@ -62,7 +62,7 @@ gradle.projectsEvaluated {
         t.doLast {
             def kt = ktProvider.get()
             def ksp = kspProvider?.get()?.kspConfig
-            if (ksp?.processorClasspath?.empty || !kspProvider?.get()?.enabled) ksp = null
+            if (ksp?.processorClasspath?.empty || kspProvider?.get()?.state?.skipMessage == 'SKIPPED') ksp = null
             def gradleKsp = ksp ? ksp.outputBaseDir.get().asFile.path + '/' : null
             def ours = { path -> ksp && path.startsWith(gradleKsp) ? props['bloody.ksp'] + '/' + path.substring(gradleKsp.length()) : path }
             def cl = kt.class.classLoader
