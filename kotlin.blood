@@ -35,7 +35,7 @@ fn State.parse(text: str) -> State {
     let lines = text.lines()
     if lines.len() == 0 { return out }
     let head = lines[0].split("\t")
-    if head.len() != 3 || head[0] != "bloody3" { return out }
+    if head.len() != 3 || head[0] != "bloody4" { return out }
     for i in 1..lines.len() {
         let f = lines[i].split("\t")
         if f.len() != 5 { return State.empty() }
@@ -47,7 +47,7 @@ fn State.parse(text: str) -> State {
 }
 
 fn State.save(s: State, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text = "bloody3\t${s.args}\t${s.classpath}\n"
+    let text = "bloody4\t${s.args}\t${s.classpath}\n"
     for f in s.sources { text.push("${f.stamp}\t${f.hash}\t${f.shape}\t${f.names}\t${f.path}\n") }
     std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
 }
@@ -69,6 +69,9 @@ fn Changes.between(old: [Source], now: [Source], shapes: bool = false) -> Change
     let removed = [s.path.clone() for s in old if hashes.contains(s.path)]
     Changes { modified, removed }
 }
+
+/// Whether the annotations of a whole Java package may have changed. They say what Kotlin and KSP see in all of its classes.
+fn Changes.in_package(c: Changes) -> bool { c.modified.any { p => p.ends_with("/package-info.java") } || c.removed.any { p => p.ends_with("/package-info.java") } }
 
 /// Adds the Kotlin files that a changed Java file may affect and that Kotlin doesn't notice itself: those that name one of its
 /// classes, or that of another Java file whose constants can depend on it. Kotlin does notice when code uses a class without
@@ -295,7 +298,7 @@ fn Step.run(s: Step, at: Paths, worker: Worker) -> Outcome needs { std.sys.Fs, s
     let now = State { args: s.args.clone(), classpath: s.classpath.clone(), sources: scan(s.dirs, old.sources)? }
     let changes = Changes.between(old.sources, now.sources, s.shapes)
     changes.add_users(old.sources, now.sources)
-    let full = old.args != now.args
+    let full = old.args != now.args || changes.in_package()
     if !full && old.classpath == now.classpath && changes.modified.len() == 0 && changes.removed.len() == 0 {
         // `compile_java` goes by this, and cares about what is inside of Java's methods.
         if old != now { now.save(state_path)? }

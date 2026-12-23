@@ -388,7 +388,8 @@ public final class Worker {
             boolean isClass = file.getKey().endsWith(".class");
             byte[] visible = isClass ? outline(bytes, "") : (file.getKey() + hash(bytes)).getBytes(StandardCharsets.UTF_8);
             all.add(visible);
-            if (isClass && visible.length > 0) types.add(typeLine(file.getKey(), visible, isLoose(bytes) ? "loose" : "class"));
+            // No code can name `package-info`, but its annotations say what Kotlin sees in all classes of the package.
+            if (isClass && visible.length > 0) types.add(typeLine(file.getKey(), visible, isLoose(bytes) || file.getKey().endsWith("package-info.class") ? "loose" : "class"));
             // In Kotlin, `getName()` of a Java class is also `name`, and Kotlin doesn't notice when that changes.
             if (isClass && !new String(bytes, StandardCharsets.ISO_8859_1).contains("Lkotlin/Metadata;")) getters.add(outline(bytes, "(get|set|is)[^a-z].*"));
         }

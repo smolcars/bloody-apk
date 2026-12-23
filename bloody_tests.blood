@@ -8,6 +8,9 @@ test "changes: edited, added and deleted files" {
     let c = Changes.between([src("a", "1"), src("b", "1"), src("gone", "1")], [src("a", "1"), src("b", "2"), src("new", "1")])
     assert c.modified == ["b", "new"]
     assert c.removed == ["gone"]
+    assert !c.in_package()
+    assert Changes.between([], [src("a/package-info.java", "1")]).in_package()
+    assert Changes.between([src("a/package-info.java", "1")], []).in_package()
 }
 
 fn affected(java: str, files: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
