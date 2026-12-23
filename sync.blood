@@ -7,7 +7,6 @@ pub struct Model {
     pub modules: Vec<str>
     pub application_id: str
     pub version_name: str
-    pub debuggable: bool
     pub libraries: Vec<str>
     /// The files of all libraries, as they are downloaded. Only for comparing with another run.
     pub jars: str
@@ -64,6 +63,8 @@ fn read_model(at: Paths) -> Model needs { std.sys.Fs } fails { std.sys.IoError, 
 fn sync(at: Paths, again: bool = false) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
     std.sys.Fs.remove(inputs_path(at)) ?? ()
+    let last = std.sys.Fs.read_text(release_path(at)) ?? ""
+    if last != "" && last != "debug" { clear(at)? }
     // From before Gradle runs, because the worker of a killed build may still change this.
     let head = sync_head(at)?
     let inputs = read_inputs(at)?
@@ -72,6 +73,7 @@ fn sync(at: Paths, again: bool = false) needs { std.sys.Process, std.sys.Fs, std
 
     gradle(at, ["bloodyExport", "--no-configuration-cache"])?
     let model = read_model(at)?
+    std.sys.Fs.write_atomic(release_path(at), std.bytes.of_str("debug"))?
     if model.unsupported.len() > 0 {
         fail Failed { message: "this project uses things that aren't supported yet: ${std.text.join(model.unsupported, "; ")}" }
     }

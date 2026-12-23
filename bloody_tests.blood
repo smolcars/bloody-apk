@@ -493,3 +493,10 @@ test "results of tests count every process, and tell which class never ended" {
     let two = "begin\ta.B\nskipped\ta.B\tx\t0\nend\ta.B\nbegin\ta.C\npassed\ta.C\tz\t1\n"
     assert Results.of([one, two]) == Results { classes: 3, passed: 2, failed: 1, skipped: 1, open: ["a.C"], parts: ["a.A$$B"] }
 }
+
+test "the APKs of a release come from the list of Android's plugin" {
+    let one = "{\"type\": \"SINGLE\", \"filters\": [], \"outputFile\": \"app-release.apk\"}"
+    assert listed_apks("{\"version\": 3, \"elements\": [$one], \"elementType\": \"File\"}")? == ["app-release.apk"]
+    assert listed_apks("{\"elements\": [$one, $one]}")?.len() == 2
+    assert (try listed_apks("")).ok() is .None
+}

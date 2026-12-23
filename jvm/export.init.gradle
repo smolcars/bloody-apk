@@ -1,6 +1,7 @@
 // Writes what `bloody` needs to know about one Android variant to a JSON file.
 // Usage: gradlew -I export.init.gradle -Pbloody.variant=V -Pbloody.out=FILE bloodyExport
 // `-Pbloody.base=DIR bloodyBase` instead makes the variant's APK without the app's own code and resources, which `bloody` then adds.
+// `-Pbloody.answer=FILE assembleV` makes all of the APK if the variant is a release and says in which folder, and otherwise only says that it isn't one.
 // `-Pbloody.base=DIR bloodyTests` says how to compile and run its unit tests, in the folder `tests` next to that.
 import groovy.json.JsonOutput
 
@@ -25,6 +26,10 @@ if (gradle.parent) return
 def wanted = props['bloody.variant']
 def cap = wanted.capitalize()
 def variants = [:]
+
+// Some build scripts look at what was asked for. Only while Gradle picks its tasks, that can be something else here.
+def asked = top.startParameter.taskNames
+gradle.taskGraph.whenReady { top.startParameter.taskNames = asked }
 
 // Lands in the configuration cache report, so `bloody` can tell its own report from the others.
 if (System.getProperty('bloody.mark')) System.getenv(System.getProperty('bloody.mark'))
@@ -73,6 +78,33 @@ gradle.projectsEvaluated {
     def root = gradle.rootProject
     def app = root.project(variants.keySet().first())
     def v = variants[app.path]
+    def sdk = app.extensions.getByName('androidComponents').sdkComponents
+
+    // Before anything here changes what Gradle does, because it makes all of a release. Of a debug variant, this makes nothing.
+    if (props['bloody.answer']) {
+        def answer = new File(props['bloody.answer'])
+        if (v.debuggable) {
+            top.startParameter.taskNames = [app.tasks.register('bloodyAnswer') { it.doLast { answer.text = 'debug' } }.get().path]
+            return
+        }
+        if (v.outputs.size() != 1) throw new GradleException("bloody: more than one APK for a variant isn't supported yet")
+        // It only looks for mistakes, and changes nothing in the APK.
+        if ("lintVital$cap".toString() in app.tasks.names) top.startParameter.excludedTaskNames += app.absoluteProjectPath("lintVital$cap")
+        // Only the one of the app, because other modules can have a task with this name too.
+        top.startParameter.taskNames = [app.absoluteProjectPath("assemble$cap")]
+        // At the end, because plugins can still change the APK from Android's own task, in a folder of their own.
+        gradle.buildFinished { result ->
+            if (result.failure) return
+            def made = v.artifacts.get(v.class.classLoader.loadClass('com.android.build.api.artifact.SingleArtifact$APK').INSTANCE).get()
+            answer.text = [sdk.adb.get().asFile.path, v.applicationId.get(), made.asFile.path].join('\n')
+        }
+        return
+    }
+    if (!v.debuggable) {
+        // So that the next build asks for it.
+        new File(new File(props['bloody.out']).parentFile, 'release').delete()
+        throw new GradleException("bloody: $wanted is a release, which only `bloody build` and `bloody run` can make; if it became one just now, run it again")
+    }
     def files = root.allprojects*.buildFile + root.allprojects.collect { new File(it.projectDir, 'gradle.properties') } +
         gradle.startParameter.allInitScripts + new File(gradle.gradleUserHomeDir, 'gradle.properties') +
         ['settings.gradle.kts', 'settings.gradle', 'local.properties', 'gradle/wrapper/gradle-wrapper.properties',
@@ -422,7 +454,6 @@ gradle.projectsEvaluated {
                 target_sdk: v.targetSdk.apiLevel,
                 version_code: out.versionCode.orNull ?: 0,
                 version_name: out.versionName.orNull ?: '',
-                debuggable: v.debuggable,
                 kotlin_dirs: kotlinDirs,
                 res_dirs: dirs('res'),
                 asset_dirs: dirs('assets'),
@@ -437,7 +468,7 @@ gradle.projectsEvaluated {
                 java_home: System.getProperty('java.home'),
                 android_tools: ['com.android.tools.r8.D8', 'com.android.zipflinger.ZipArchive', 'com.android.signflinger.SignedApk', 'com.android.apksig.ApkSigner', 'org.objectweb.asm.ClassReader']
                     .collect { v.class.classLoader.loadClass(it).protectionDomain.codeSource.location.toURI().path }.unique(),
-                adb: app.extensions.getByName('androidComponents').sdkComponents.adb.get().asFile.path,
+                adb: sdk.adb.get().asFile.path,
                 build_tools: buildTools*.path,
                 build_tools_api: api*.path,
                 kotlin_args: args,

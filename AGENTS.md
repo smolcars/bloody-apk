@@ -1,6 +1,6 @@
 # Working on bloody-apk
 
-bloody-apk builds Android apps much faster than Gradle while people keep their Gradle files. Gradle runs only to read a project's setup and, for now, to handle its manifest and the resources of projects that `jvm/Resources.java` can't build yet. Read [the README](README.md) and the comments at the top of the files you touch before changing behavior.
+bloody-apk builds Android apps much faster than Gradle while people keep their Gradle files. Gradle runs only to read a project's setup, to make release APKs and, for now, to handle the manifest and the resources of projects that `jvm/Resources.java` can't build yet. Read [the README](README.md) and the comments at the top of the files you touch before changing behavior.
 
 ## Before coding
 

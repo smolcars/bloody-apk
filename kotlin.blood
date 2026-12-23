@@ -397,6 +397,10 @@ fn kotlin_step(at: Paths, model: Model, worker: Worker, known: Vec<str>, began: 
 /// Generates and compiles what changed since the last call, and with `apk` makes that too. False when the code has errors.
 fn build(at: Paths, apk: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
+    if apk && make_release(at)? {
+        std.sys.Stdio.eprintln("${apk_path(at)} (${since(start)} ms)")
+        return true
+    }
     let done = compile(at)?
     if done is .Failed { return false }
     if apk {

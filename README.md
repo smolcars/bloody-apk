@@ -5,8 +5,8 @@
 **Build Android apps fast, without changing your project.**
 
 > [!WARNING]
-> **This is an early experiment.** It only makes debug APKs, and has only been tried on five apps. Keep using Gradle for
-> everything you release.
+> **This is an early experiment.** It is made for debug APKs, and has only been tried on five apps. Keep using Gradle for
+> everything you publish.
 
 ## What it is
 
@@ -33,7 +33,7 @@ stops and tells you why, so you never get a wrong build.
 | Apps with more than one module | ✅ Works, but Gradle still compiles the other modules if one of them has no Kotlin or does something unusual, and it still builds their resources |
 | Java annotation processors with kapt | Not started |
 | C and C++ code | Not started |
-| Release builds | Not started |
+| Release builds | Gradle still makes and signs these, so they also work for apps that bloody can't build itself. bloody never sees your keys, and leaves out lint's check for releases |
 
 These apps give the same APK as with Gradle, after a full build and after a series of edits:
 [noah](https://github.com/smolcars/noah), [Wikipedia](https://github.com/wikimedia/apps-android-wikipedia),
@@ -50,6 +50,10 @@ From an edit to a finished APK of noah (446 Kotlin files) on an M4 Mac, with bot
 | Nothing changed | 0.01 s | 0.6 s |
 | One line changed inside a function | 0.5 s | 2.0 s |
 | One text changed in a resource file | 0.8 s | 1.2 s |
+
+A release takes as long as with Gradle, because Gradle makes it. Nearly all of that is R8, which shrinks the code. With
+`-XX:+UseParallelGC` added to `org.gradle.jvmargs` in your `gradle.properties`, noah's went from 37 s to 24 s after a one-line
+edit.
 
 Running KSP and compiling all of the Kotlin takes about as long as with Gradle (17 s and 18 s), because both use the same
 compiler.

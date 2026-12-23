@@ -8,6 +8,10 @@ fn res_path(at: Paths, name: str) -> str { std.path.join(at.state, "res/$name") 
 
 fn apk_path(at: Paths) -> str { std.path.join(at.state, "app.apk") }
 
+/// What Gradle said last about this variant: `debug`, or for a release three lines with where `adb` is, the name of the app and the
+/// folder with Gradle's APK. Or `?` until it made the first one.
+fn release_path(at: Paths) -> str { std.path.join(at.state, "release") }
+
 /// The names of files because of which Gradle has to compile the other modules, until the next `bloody sync`.
 fn clash_path(at: Paths) -> str { std.path.join(at.state, "clash") }
 
@@ -45,12 +49,62 @@ fn settled(at: Paths, dir: str, lists: [str], began: std.time.Timestamp) -> Vec<
     move stamps
 }
 
+/// Lets Gradle make and sign the whole APK if this is a release, and otherwise returns false. Shrinking the code takes nearly all of the
+/// time, with the same tool either way.
+fn make_release(at: Paths) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Failed } {
+    let start = std.sys.Clock.now()
+    let last = std.sys.Fs.read_text(release_path(at)) ?? ""
+    // If it became a release since then, the sync notices.
+    if last == "debug" { return false }
+    if last == "" {
+        clear(at)?
+        std.sys.Fs.write_atomic(release_path(at), std.bytes.of_str("?"))?
+    }
+    let answer = std.path.join(at.state, "release.new")
+    std.sys.Fs.remove(answer) ?? ()
+    // By its usual name, because some build scripts look at that to decide how to sign.
+    gradle(at, ["assemble${capitalize(at.variant)}", "-Pbloody.answer=$answer", "--no-configuration-cache"])?
+    let said = read_own(answer)?
+    if said == "debug" && last != "" { clear(at)? }
+    if said != "debug" {
+        // Only now that Gradle is done, because some projects sign their APK in a step after everything else.
+        let made = said.split("\n")[2]
+        let apks = listed_apks(std.sys.Fs.read_text(std.path.join(made, "output-metadata.json")) ?? "") ?? []
+        if apks.len() != 1 { fail Failed { message: "expected one APK in $made, found ${apks.len()}" } }
+        let _ = std.sys.Fs.copy_file(std.path.join(made, apks[0]), apk_path(at))?
+    }
+    std.sys.Fs.write_atomic(release_path(at), std.bytes.of_str(said))?
+    if said == "debug" { return false }
+    std.sys.Stdio.eprintln("gradle: release, ok, but without lint's check for releases (${since(start)} ms)")
+    true
+}
+
+/// The APKs in the list that Android's plugin keeps next to them.
+fn listed_apks(json: str) -> Vec<str> fails { std.json.Bad } {
+    let list = std.json.Cursor.new(std.bytes.of_str(json)).field("elements")?
+    let out: Vec<str> = []
+    while list.next_elem()? is .Some(apk) { out.push(apk.field("outputFile")?.as_str()?) }
+    move out
+}
+
+/// Starts over when a variant becomes a release or stops being one. Gradle does some of its tasks differently for the two, and wouldn't
+/// notice.
+fn clear(at: Paths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // What Gradle said goes last, or a build after one that was killed here wouldn't know that it has to go on.
+    let keep: Vec<str> = ["lock", "worker.lock", "release"]
+    // A worker may still be writing for a build that was killed.
+    // shortcut: only macOS makes this wait for a lock that Java has, use a range lock once Linux is supported.
+    std.sys.Fs.with_lock(std.path.join(at.state, "worker.lock"), .Exclusive) {
+        for e in std.sys.Fs.list(at.state)? { if !keep.contains(e.name) { std.sys.Fs.remove_tree(std.path.join(at.state, e.name))? } }
+    }?
+    std.sys.Fs.remove(release_path(at)) ?? ()
+}
+
 /// Lets Gradle make the base APK, and remembers the state of every file that went into it.
 /// shortcut: any change to the manifest needs this Gradle run, merge it here too if people edit it often.
 fn make_base(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
     let model = read_model(at)?
-    if !model.debuggable { fail not_in_apks("a variant that is not debuggable, such as a release") }
     let list = base_path(at, "inputs.txt")
     let began = std.sys.Clock.wall()
     let old = if is_synced(at)? && has_base(at)? { read_own(list)? } else { "" }
@@ -164,22 +218,29 @@ fn pack(at: Paths, model: Model, worker: Worker) -> bool needs { std.sys.Fs, std
 }
 
 /// Puts the APK on the connected device and opens the app.
-fn launch(at: Paths, model: Model) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Failed } {
+fn launch(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
+    let said = read_own(release_path(at))?.split("\n")
+    if said.len() < 2 {
+        let model = read_model(at)?
+        said = [model.adb, model.application_id]
+    }
+    let tool = said[0]
+    let app = said[1]
     // Only sends what changed since the last install.
-    let _ = adb(model, ["install", "-r", "--fastdeploy", apk_path(at)])?
-    let found = adb(model, ["shell", "cmd", "package", "resolve-activity", "--brief", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", model.application_id.clone()])?
+    let _ = adb(tool, ["install", "-r", "--fastdeploy", apk_path(at)])?
+    let found = adb(tool, ["shell", "cmd", "package", "resolve-activity", "--brief", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", app.clone()])?
     // Android answers with a screen of its own when the app has several to choose from.
-    let screens = [l.trim().clone() for l in found.lines() if l.trim().starts_with("${model.application_id}/")]
+    let screens = [l.trim().clone() for l in found.lines() if l.trim().starts_with("$app/")]
     if screens.len() == 0 { fail Failed { message: "installed, but the app doesn't have exactly one screen to open; open it by hand" } }
     // The same way the home screen does it, or tapping the icon later would open the app a second time.
-    let opened = adb(model, ["shell", "am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", "'${screens[0]}'"])?
+    let opened = adb(tool, ["shell", "am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", "'${screens[0]}'"])?
     if (opened.lines().any { l => l.starts_with("Error") }) { fail Failed { message: "installed, but the app doesn't open:\n$opened" } }
-    std.sys.Stdio.eprintln("phone: installed and opened ${model.application_id} (${since(start)} ms)")
+    std.sys.Stdio.eprintln("phone: installed and opened $app (${since(start)} ms)")
 }
 
-fn adb(model: Model, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Failed } {
-    let cmd = std.sys.command(model.adb)
+fn adb(tool: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    let cmd = std.sys.command(tool)
     cmd.args = args.clone()
     let out = std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { output } => fail Failed { message: "adb ${args[0]} failed\n${output.stdout}${output.stderr}" }
