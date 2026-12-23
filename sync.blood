@@ -16,6 +16,8 @@ pub struct Model {
     pub java_home: str
     pub build_tools: Vec<str>
     pub kotlin_args: Vec<str>
+    /// The part of a request to the worker that describes this project's KSP setup. Empty without KSP.
+    pub ksp: Vec<str>
     pub kotlin_dirs: Vec<str>
     pub kotlin_sources: Vec<str>
     pub classpath: Vec<str>
@@ -58,7 +60,7 @@ fn sync(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
     if model.unsupported.len() > 0 {
         fail Failed { message: "this project uses things that aren't supported yet: ${std.text.join(model.unsupported, "; ")}" }
     }
-    let scanned = [s.path.clone() for s in scan(model.kotlin_dirs, [])?]
+    let scanned = [s.path.clone() for s in scan(model.kotlin_dirs, [], false)?]
     if scanned != model.kotlin_sources {
         fail Failed { message: "found ${scanned.len()} source files but Gradle compiles ${model.kotlin_sources.len()}, so this project picks its sources in a way that isn't supported yet" }
     }
@@ -127,7 +129,7 @@ fn is_synced(at: Paths) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sy
 fn gradle(at: Paths, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, Failed } {
     let cmd = std.sys.command(std.path.join(at.project, "gradlew"))
     cmd.cwd = at.project.clone()
-    cmd.args = ["-I", std.path.join(at.jvm, "export.init.gradle"), "-Pbloody.variant=${at.variant}", "-Pbloody.out=${model_path(at)}", "--console=plain", "--quiet"]
+    cmd.args = ["-I", std.path.join(at.jvm, "export.init.gradle"), "-Pbloody.variant=${at.variant}", "-Pbloody.out=${model_path(at)}", "-Pbloody.ksp=${ksp_out(at)}", "--console=plain", "--quiet"]
     cmd.args.append_move(args.clone())
     let _ = std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { output } => fail Failed { message: "Gradle failed\n${output.stdout}${output.stderr}" }

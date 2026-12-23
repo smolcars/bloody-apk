@@ -87,7 +87,8 @@ fn State.doubt_edited(mut s: State) needs { std.sys.Fs } {
 }
 
 /// Every Kotlin and Java file under `dirs`, sorted by path. Reuses the hashes in `old` where the stamp matches.
-fn scan(dirs: [str], old: [Source]) -> Vec<Source> needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+/// With `shapes`, the hash of a Kotlin file leaves out what is inside its functions.
+fn scan(dirs: [str], old: [Source], shapes: bool) -> Vec<Source> needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
     let known: Map<str, u64> = []
     for i in 0..old.len() { known.insert(old[i].path.clone(), i) }
     let out: Vec<Source> = []
@@ -105,7 +106,10 @@ fn scan(dirs: [str], old: [Source]) -> Vec<Source> needs { std.sys.Fs } fails { 
                 let stamp = file_stamp(path)?
                 let hash = match known.lookup(path) {
                     .Some(i) if old[i].stamp == stamp => old[i].hash.clone()
-                    _ => hex(std.hash.blake3(std.sys.Fs.read(path)?))
+                    _ => {
+                        let bytes = std.sys.Fs.read(path)?
+                        if shapes && e.name.ends_with(".kt") { hash_of(shape(std.text.from_utf8_lossy(bytes))) } else { hex(std.hash.blake3(bytes)) }
+                    }
                 }
                 out.push(Source { path, stamp, hash })
             }
@@ -150,69 +154,118 @@ fn classpath_key(entries: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoE
             text.push("$path ${file_stamp(path)?}\n")
         }
     }
-    hex(std.hash.blake3(std.bytes.of_str(text)))
+    hash_of(text)
+}
+
+/// One piece of work for the worker that turns source files into `out`, redoing only what changed.
+pub struct Step {
+    pub name: str
+    pub out: str
+    /// A hash. When it changes, everything is redone.
+    pub args: str
+    /// A hash too, but the worker can tell what a change to it affects.
+    pub classpath: str
+    /// The request to the worker, without the sources.
+    pub lines: Vec<str>
+    pub dirs: Vec<str>
+    /// Whether changes inside function bodies don't matter.
+    pub shapes: bool
 }
 
 @derive(Copy)
 pub enum Outcome { Failed, Unchanged, Changed }
 
-/// Compiles what changed since the last call. `Failed` when the code has errors, which are already printed.
-fn kotlin(at: Paths) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
+/// `Failed` when the code has errors, which are already printed.
+fn Step.run(s: Step, at: Paths, worker: Worker) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
-    let model = read_model(at)?
-    let dir = std.path.join(at.state, "kotlin")
-    let classes = std.path.join(dir, "classes")
+    let dir = std.path.join(at.state, s.name)
     let state_path = std.path.join(dir, "state.txt")
-    // shortcut: trusts that nobody edits files inside `classes`, record their stamps if that ever happens.
-    let old = if std.sys.Fs.exists(classes)? { State.parse(std.sys.Fs.read_text(state_path) ?? "") } else { State.empty() }
-    let worker = Worker.of(at, model)?
-    let now = State {
-        args: hex(std.hash.blake3(std.bytes.of_str("${at.project}\n${worker.key}\n${std.text.join(model.kotlin_args, "\n")}")))
-        classpath: classpath_key(model.classpath)?
-        sources: scan(model.kotlin_dirs, old.sources)?
-    }
+    // shortcut: trusts that nobody edits files inside `out`, record their stamps if that ever happens.
+    let old = if std.sys.Fs.exists(s.out)? { State.parse(std.sys.Fs.read_text(state_path) ?? "") } else { State.empty() }
+    let now = State { args: s.args.clone(), classpath: s.classpath.clone(), sources: scan(s.dirs, old.sources, s.shapes)? }
     let changes = Changes.between(old.sources, now.sources)
     let full = old.args != now.args
     if !full && old.classpath == now.classpath && changes.modified.len() == 0 && changes.removed.len() == 0 { return .Unchanged }
 
-    std.sys.Fs.make_dir_all(classes)?
+    std.sys.Fs.make_dir_all(s.out)?
     State.pending(old, now, changes).save(state_path)?
     let request = std.bytes.Bytes.new()
-    let put = [("dest", classes.clone()), ("work", std.path.join(dir, "ic"))]
-    for p in put { line(mut request, p.0, p.1) }
+    line(mut request, "dest", s.out)
+    line(mut request, "work", std.path.join(dir, "ic"))
     if full { line(mut request, "full", "1") }
-    for a in model.kotlin_args { line(mut request, "arg", a) }
-    let present = [p.clone() for p in model.classpath if is_there(p)]
-    line(mut request, "arg", "-classpath")
-    line(mut request, "arg", std.text.join(present, ":"))
-    for p in present { line(mut request, if p.starts_with(at.project) { "own" } else { "lib" }, p) }
-    for s in now.sources { line(mut request, "src", s.path) }
+    for l in s.lines {
+        request.push_str(l)
+        request.push_byte('\n')
+    }
+    for f in now.sources { line(mut request, "src", f.path) }
     for p in changes.modified { line(mut request, "mod", p) }
     for p in changes.removed { line(mut request, "del", p) }
     request.push_str("go\n")
 
-    let scanned = since(start)
     let ok = worker.ask(request)?
     if ok {
         now.doubt_edited()
         now.save(state_path)?
     }
     let what = if full { "everything" } else { "${changes.modified.len()} changed, ${changes.removed.len()} removed" }
-    std.sys.Stdio.eprintln("kotlin: $what of ${now.sources.len()} files, ${if ok { "ok" } else { "failed" }} (${since(start)} ms, $scanned ms before the compiler)")
+    std.sys.Stdio.eprintln("${s.name}: $what of ${now.sources.len()} files, ${if ok { "ok" } else { "failed" }} (${since(start)} ms)")
     if ok { .Changed } else { .Failed }
 }
 
-/// Compiles until nothing is left to do, because files and the setup can change while this runs. False when the code has errors.
+/// Where KSP's generated sources, classes and resources go.
+fn ksp_out(at: Paths) -> str { std.path.join(at.state, "ksp/out") }
+
+/// The code generators that run on the project's declarations.
+fn ksp_step(at: Paths, model: Model, worker: Worker) -> Step needs { std.sys.Fs } fails { std.sys.IoError } {
+    let jars: Vec<str> = []
+    for l in model.ksp {
+        for key in ["set\tLibraries=", "processor\t"] {
+            if l.starts_with(key) && !l.contains(ksp_out(at)) { jars.push(l[key.len()..].clone()) }
+        }
+    }
+    // shortcut: a changed library reruns every processor on every file, tell KSP which classes changed if that gets slow.
+    // shortcut: files that processor options point to aren't tracked, add them to `jars` when a processor reads one.
+    let args = hash_of("${at.project}\n${worker.key}\n${classpath_key(jars)?}\n${std.text.join(model.ksp, "\n")}")
+    Step { name: "ksp", out: ksp_out(at), args, classpath: "", lines: model.ksp.clone(), dirs: model.kotlin_dirs.clone(), shapes: true }
+}
+
+fn kotlin_step(at: Paths, model: Model, worker: Worker) -> Step needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines = ["arg\t$a" for a in model.kotlin_args]
+    let present = [p.clone() for p in model.classpath if is_there(p)]
+    lines.push("arg\t-classpath")
+    lines.push("arg\t${std.text.join(present, ":")}")
+    for p in present { lines.push("${if p.starts_with(at.project) { "own" } else { "lib" }}\t$p") }
+    let dirs = model.kotlin_dirs.clone()
+    if model.ksp.len() > 0 {
+        dirs.push(std.path.join(ksp_out(at), "kotlin"))
+        dirs.push(std.path.join(ksp_out(at), "java"))
+    }
+    Step {
+        name: "kotlin"
+        out: std.path.join(at.state, "kotlin/classes")
+        args: hash_of("${at.project}\n${worker.key}\n${std.text.join(model.kotlin_args, "\n")}")
+        classpath: classpath_key(model.classpath)?
+        lines
+        dirs
+        shapes: false
+    }
+}
+
+/// Generates and compiles what changed since the last call. False when the code has errors.
 fn build(at: Paths) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
     let worked = false
+    // Until nothing is left to do, because files and the setup can change while this runs.
     while true {
         if !is_synced(at)? { sync(at)? }
-        match kotlin(at)? {
-            .Failed => return false
-            .Changed => { worked = true }
-            .Unchanged => break
-        }
+        let model = read_model(at)?
+        let worker = Worker.of(at, model)?
+        let ksp = if model.ksp.len() > 0 { ksp_step(at, model, worker)?.run(at, worker)? } else { Outcome.Unchanged }
+        if ksp is .Failed { return false }
+        let kotlin = kotlin_step(at, model, worker)?.run(at, worker)?
+        if kotlin is .Failed { return false }
+        if ksp is .Unchanged && kotlin is .Unchanged { break }
+        worked = true
     }
     if !worked { std.sys.Stdio.eprintln("kotlin: up to date (${since(start)} ms)") }
     true

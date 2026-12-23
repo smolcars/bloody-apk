@@ -48,10 +48,10 @@ test "scan finds sources in order, skips missing folders and notices edits" {
         std.sys.write_text("s/x/B.kt", "b")?
         std.sys.write_text("s/A.java", "a")?
         std.sys.write_text("s/notes.txt", "n")?
-        let first = scan(["s", "missing"], [])?
+        let first = scan(["s", "missing"], [], false)?
         assert [f.path.clone() for f in first] == ["s/A.java", "s/x/B.kt"]
         std.sys.write_text("s/x/B.kt", "changed")?
-        assert Changes.between(first, scan(["s"], first)?).modified == ["s/x/B.kt"]
+        assert Changes.between(first, scan(["s"], first, false)?).modified == ["s/x/B.kt"]
     }
 }
 
@@ -60,13 +60,13 @@ test "an edit made and undone while compiling still counts as a change" {
         std.sys.Fs.make_dir_all("s")?
         std.sys.write_text("s/A.kt", "one")?
         std.sys.write_text("s/B.kt", "same")?
-        let compiled = state(scan(["s"], [])?)
+        let compiled = state(scan(["s"], [], false)?)
         std.sys.write_text("s/A.kt", "longer")?
         compiled.doubt_edited()
         std.sys.write_text("s/A.kt", "one")?
-        let again = scan(["s"], compiled.sources)?
+        let again = scan(["s"], compiled.sources, false)?
         assert Changes.between(compiled.sources, again).modified == ["s/A.kt"]
-        assert Changes.between(again, scan(["s"], again)?).modified.len() == 0
+        assert Changes.between(again, scan(["s"], again, false)?).modified.len() == 0
     }
 }
 
@@ -84,25 +84,25 @@ test "a file or folder behind a link counts as changed when its target does" {
         std.sys.Fs.symlink("$shared/more", "$s/more")?
         std.sys.Fs.symlink("$shared/nothing", "$s/README.md")?
         // The second folder is in the first one too.
-        let first = scan([s.clone(), "$s/more"], [])?
+        let first = scan([s.clone(), "$s/more"], [], false)?
         let key = classpath_key(["$s/A.kt"])?
         assert first.len() == 2
         std.sys.write_text("$shared/A.kt", "longer")?
         std.sys.write_text("$shared/more/B.kt", "longer")?
-        assert Changes.between(first, scan([s.clone()], first)?).modified == ["$s/A.kt", "$s/more/B.kt"]
+        assert Changes.between(first, scan([s.clone()], first, false)?).modified == ["$s/A.kt", "$s/more/B.kt"]
         assert classpath_key(["$s/A.kt"])? != key
 
         // The link points elsewhere, to a file of the same size and age.
         std.sys.write_text("$shared/C.kt", "LONGER")?
         let time = std.sys.FileTime.At { value: std.time.Timestamp { ns: 1 } }
         for f in ["A", "C"] { std.sys.Fs.set_times("$shared/$f.kt", time, time)? }
-        let second = scan([s.clone()], [])?
+        let second = scan([s.clone()], [], false)?
         std.sys.Fs.remove("$s/A.kt")?
         let before = std.sys.Clock.wall()
         assert !touched_since("$s/A.kt", before)
         std.sys.Fs.symlink("$shared/C.kt", "$s/A.kt")?
         assert touched_since("$s/A.kt", before)
-        assert Changes.between(second, scan([s.clone()], second)?).modified == ["$s/A.kt"]
+        assert Changes.between(second, scan([s.clone()], second, false)?).modified == ["$s/A.kt"]
     }
 }
 
@@ -112,7 +112,7 @@ test "scan skips the files Gradle's default excludes do" {
         std.sys.write_text("s/A.kt", "a")?
         std.sys.write_text("s/._A.kt", "metadata")?
         std.sys.Fs.symlink("someone@host.123", "s/.#A.kt")?
-        assert [f.path.clone() for f in scan(["s"], [])?] == ["s/A.kt"]
+        assert [f.path.clone() for f in scan(["s"], [], false)?] == ["s/A.kt"]
     }
 }
 
@@ -187,4 +187,25 @@ test "variant names become task names" {
     assert capitalize("regtestDebug") == "RegtestDebug"
     assert capitalize("Debug") == "Debug"
     assert capitalize("") == ""
+}
+
+test "only what is inside function bodies can change without running KSP again" {
+    let before = """
+        @AppFunction fun hi(name: str): String { return "a" }
+        fun <T> List<T>.first(): (T) -> Unit where T : Any { x() }
+        val one = 1
+        """
+    assert shape(before) != before
+    assert shape(before) == shape(before.replace("\"a\"", "\"b } $${ c() }\" + '}' /* } */").replace("x()", "y { z() }"))
+    // What a declaration looks like.
+    for edit in [("name", "other"), ("@AppFunction ", ""), ("String {", "Int {"), ("T : Any", "T : B"), ("= 1", "= 2")] {
+        assert shape(before) != shape(before.replace(edit.0, edit.1))
+    }
+    // Processors can find these, or the code isn't understood.
+    for body in ["class A", "@B val c = 1", "fun d() {}", "val e = object : F {}", "\"\"\"", "$$$$\"$$\""] {
+        let text = "fun a() { $body }"
+        assert shape(text) == text
+    }
+    // The type comes from the code.
+    for text in ["fun a() = b { 1 }", "val a get() = run { 1 }", "val a by lazy { 1 }"] { assert shape(text) == text }
 }

@@ -69,6 +69,8 @@ fn since(start: u64) -> u64 needs { std.sys.Clock } {
     (std.sys.Clock.now() - start) / 1_000_000
 }
 
+fn hash_of(text: str) -> str { hex(std.hash.blake3(std.bytes.of_str(text))) }
+
 fn hex(digest: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(digest.len() * 2)
     for b in digest { out.push_hex(b.to_u64(), 2, .Lower) }
