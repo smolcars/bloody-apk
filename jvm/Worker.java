@@ -16,7 +16,9 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.jetbrains.kotlin.buildtools.api.BaseIncrementalCompilationConfiguration;
 import org.jetbrains.kotlin.buildtools.api.CompilationResult;
 import org.jetbrains.kotlin.buildtools.api.KotlinLogger;
@@ -57,7 +59,7 @@ public final class Worker {
                 }
             }
         }
-        Files.deleteIfExists(socket);
+        // The socket stays: a new worker may have replaced it already, and `bloody` cleans up dead ones.
     }
 
     static void serve(KotlinToolchains kotlin, Path snapshots, SocketChannel client) throws IOException {
@@ -81,7 +83,9 @@ public final class Worker {
         Path dest, work;
         boolean full;
         final List<String> args = new ArrayList<>();
-        final List<Path> sources = new ArrayList<>(), libraries = new ArrayList<>(), projectClasses = new ArrayList<>();
+        final List<Path> sources = new ArrayList<>();
+        /** In classpath order: when two entries hold the same class, the first one wins. */
+        final Map<Path, ClassSnapshotGranularity> classpath = new LinkedHashMap<>();
         final List<File> modified = new ArrayList<>(), removed = new ArrayList<>();
 
         /** Null when the client hung up before "go", so a half-sent request never compiles. */
@@ -97,8 +101,8 @@ public final class Worker {
                     case "full" -> r.full = true;
                     case "arg" -> r.args.add(value);
                     case "src" -> r.sources.add(Path.of(value));
-                    case "lib" -> r.libraries.add(Path.of(value));
-                    case "own" -> r.projectClasses.add(Path.of(value));
+                    case "lib" -> r.classpath.putIfAbsent(Path.of(value), ClassSnapshotGranularity.CLASS_LEVEL);
+                    case "own" -> r.classpath.putIfAbsent(Path.of(value), ClassSnapshotGranularity.CLASS_MEMBER_LEVEL);
                     case "mod" -> r.modified.add(new File(value));
                     case "del" -> r.removed.add(new File(value));
                     default -> throw new IOException("bad request line: " + line);
@@ -120,8 +124,7 @@ public final class Worker {
         Files.writeString(running, "");
         try (KotlinToolchains.BuildSession session = kotlin.createBuildSession()) {
             List<Path> snapshots = new ArrayList<>();
-            for (Path p : r.libraries) if (Files.exists(p)) snapshots.add(snapshot(session, jvm, cache, p, ClassSnapshotGranularity.CLASS_LEVEL));
-            for (Path p : r.projectClasses) if (Files.exists(p)) snapshots.add(snapshot(session, jvm, cache, p, ClassSnapshotGranularity.CLASS_MEMBER_LEVEL));
+            for (var e : r.classpath.entrySet()) snapshots.add(snapshot(session, jvm, cache, e.getKey(), e.getValue()));
 
             JvmCompilationOperation.Builder op = jvm.jvmCompilationOperationBuilder(r.sources, r.dest);
             op.getCompilerArguments().applyArgumentStrings(r.args);
@@ -135,15 +138,16 @@ public final class Worker {
             op.set(JvmCompilationOperation.INCREMENTAL_COMPILATION, ic.build());
             var result = session.executeOperation(op.build(), kotlin.createInProcessExecutionPolicy(), new ClientLogger(out));
             boolean ok = result == CompilationResult.COMPILATION_SUCCESS;
-            boolean kept = (full ? r.sources : r.modified.stream().map(File::toPath).toList()).stream().allMatch(Files::exists);
-            if (kept && (ok || result == CompilationResult.COMPILATION_ERROR)) Files.delete(running);
-            return ok;
+            boolean kept = r.sources.stream().allMatch(Files::exists);
+            if (!kept) out.write("e: a source file disappeared while it was being compiled; run it again\n");
+            else if (ok || result == CompilationResult.COMPILATION_ERROR) Files.delete(running);
+            return ok && kept;
         }
     }
 
     /** A summary of one classpath entry's ABI, which tells the compiler what a changed library affects. */
     static Path snapshot(KotlinToolchains.BuildSession session, JvmPlatformToolchain jvm, Path cache, Path entry, ClassSnapshotGranularity detail) throws Exception {
-        String stamp = Files.isDirectory(entry) ? "dir" : Files.getLastModifiedTime(entry).toMillis() + ":" + Files.size(entry);
+        String stamp = Files.isDirectory(entry) ? "dir" : Files.getLastModifiedTime(entry) + ":" + Files.size(entry);
         byte[] key = MessageDigest.getInstance("SHA-256").digest((entry + "|" + stamp + "|" + detail).getBytes(StandardCharsets.UTF_8));
         Path file = cache.resolve(HexFormat.of().formatHex(key, 0, 16) + ".snap");
         // A directory's own timestamp says nothing about the classes inside it, so redo those every time.

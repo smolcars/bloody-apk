@@ -5,7 +5,8 @@
 Created in [T3 Code](https://t3.codes).
 
 A fast way to build Android apps that keeps your Gradle files. Gradle runs only to read the project's setup; everything
-after that skips it. Early prototype: so far it compiles Kotlin and doesn't make an APK yet.
+after that skips it. Early prototype: so far it compiles the Kotlin of apps that have a single module, and doesn't make
+an APK yet. A project it can't build correctly is refused with the reason.
 
 ```sh
 blood build -o bloody

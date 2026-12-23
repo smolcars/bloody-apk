@@ -29,7 +29,7 @@ fn Worker.of(at: Paths, model: Model) -> Worker needs { std.sys.Fs } fails { std
         std.text.join(api, ":"),
         source,
         socket.clone(),
-        std.path.join(at.home, "snapshots"),
+        std.path.join(at.home, "$key.snapshots"),
         all,
     ]
     Worker { key, java, args, socket, log: std.path.join(at.home, "$key.log") }
@@ -62,9 +62,26 @@ fn Worker.exchange(w: Worker, request: std.bytes.Bytes) -> str needs { std.sys.U
     std.text.from_utf8_lossy(reply)
 }
 
-fn Worker.connect(w: Worker) -> std.os.Fd needs { std.sys.Unix, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Failed } {
+fn Worker.connect(w: Worker) -> std.os.Fd needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Failed } {
     if (try std.sys.Unix.connect(w.socket)).ok() is .Some(fd) { return fd }
-    // A worker that was killed leaves its socket behind.
+    // One at a time, or two builds would each start a worker and one of the two could never be reached.
+    std.sys.Fs.with_lock("${w.socket}.lock", .Exclusive) { w.start()? }?
+    std.sys.Unix.connect(w.socket)?
+}
+
+fn Worker.answers(w: Worker) -> bool needs { std.sys.Unix, std.sys.Net } {
+    match move (try std.sys.Unix.connect(w.socket)).ok() {
+        .Some(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .None => false
+    }
+}
+
+fn Worker.start(w: Worker) needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Failed } {
+    if w.answers() { return }
+    // A worker that has gone leaves its socket behind.
     std.sys.Fs.remove(w.socket) ?? ()
     let cmd = std.sys.command(w.java)
     cmd.args = w.args.clone()
@@ -77,7 +94,7 @@ fn Worker.connect(w: Worker) -> std.os.Fd needs { std.sys.Unix, std.sys.Process,
     let start = std.sys.Clock.now()
     while since(start) < START_LIMIT_MS {
         std.sys.Clock.sleep(std.time.millis(20))
-        if (try std.sys.Unix.connect(w.socket)).ok() is .Some(fd) { return fd }
+        if w.answers() { return }
     }
     fail Failed { message: "the Kotlin worker didn't start; see ${w.log}" }
 }

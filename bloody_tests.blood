@@ -64,7 +64,54 @@ test "an edit made and undone while compiling still counts as a change" {
         std.sys.write_text("s/A.kt", "longer")?
         compiled.doubt_edited()
         std.sys.write_text("s/A.kt", "one")?
-        assert Changes.between(compiled.sources, scan(["s"], compiled.sources)?).modified == ["s/A.kt"]
+        let again = scan(["s"], compiled.sources)?
+        assert Changes.between(compiled.sources, again).modified == ["s/A.kt"]
+        assert Changes.between(again, scan(["s"], again)?).modified.len() == 0
+    }
+}
+
+test "a file or folder behind a link counts as changed when its target does" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let s = tmp.join("s")?
+        let shared = tmp.join("shared")?
+        std.sys.Fs.make_dir_all(s)?
+        std.sys.Fs.make_dir_all("$shared/more")?
+        std.sys.write_text("$shared/A.kt", "one")?
+        std.sys.write_text("$shared/more/B.kt", "one")?
+        std.sys.Fs.symlink("$shared/A.kt", "$s/A.kt")?
+        std.sys.Fs.symlink("$shared/more", "$s/more")?
+        let first = scan([s.clone()], [])?
+        let key = classpath_key(["$s/A.kt"])?
+        assert first.len() == 2
+        std.sys.write_text("$shared/A.kt", "longer")?
+        std.sys.write_text("$shared/more/B.kt", "longer")?
+        assert Changes.between(first, scan([s.clone()], first)?).modified == ["$s/A.kt", "$s/more/B.kt"]
+        assert classpath_key(["$s/A.kt"])? != key
+    }
+}
+
+test "scan skips the files Gradle's default excludes do" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("s")?
+        std.sys.write_text("s/A.kt", "a")?
+        std.sys.write_text("s/._A.kt", "metadata")?
+        std.sys.Fs.symlink("someone@host.123", "s/.#A.kt")?
+        assert [f.path.clone() for f in scan(["s"], [])?] == ["s/A.kt"]
+    }
+}
+
+test "sync reads its own report, not a newer one from another build" {
+    provide { std.sys.MemFs } {
+        let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
+        let began = std.time.Timestamp { ns: 0 }
+        for name in ["mine", "other"] { std.sys.Fs.make_dir_all("/p/build/reports/configuration-cache/key/$name")? }
+        std.sys.write_text("/p/build/reports/configuration-cache/key/mine/r.html", "has BLOODY_1")?
+        std.sys.write_text("/p/build/reports/configuration-cache/key/other/r.html", "has BLOODY_2")?
+        assert take_report(at, "BLOODY_1", began)? == "has BLOODY_1"
+        assert (try take_report(at, "BLOODY_1", began)).ok() is .None
+        assert std.sys.Fs.exists("/p/build/reports/configuration-cache/key/other/r.html")?
     }
 }
 
@@ -83,7 +130,7 @@ test "a sync goes stale when a file, variable or missing file changes" {
         std.sys.Fs.make_dir_all("/p/s")?
         std.sys.write_text("/p/build.gradle.kts", "one")?
         std.sys.Env.Test.set("DSN", "secret")
-        let inputs = [Input { kind: "file", name: "build.gradle.kts" }, Input { kind: "env", name: "DSN" }, Input { kind: "file", name: "local.properties" }]
+        let inputs = [Input { kind: "file", name: "build.gradle.kts" }, Input { kind: "env", name: "DSN" }, Input { kind: "envs", name: "ORG_GRADLE_PROJECT_" }, Input { kind: "file", name: "local.properties" }]
         let text = ""
         for i in inputs { text.push("${i.kind}\t${i.name}\t${fingerprint(at, i)?}\n") }
         assert !is_synced(at)?
@@ -98,8 +145,19 @@ test "a sync goes stale when a file, variable or missing file changes" {
         std.sys.Env.Test.set("DSN", "other")
         assert !is_synced(at)?
         std.sys.Env.Test.set("DSN", "secret")
+        std.sys.Env.Test.set("ORG_GRADLE_PROJECT_mode", "fast")
+        assert !is_synced(at)?
+        std.sys.Env.Test.unset("ORG_GRADLE_PROJECT_mode")
+        assert is_synced(at)?
         std.sys.write_text("/p/local.properties", "")?
         assert !is_synced(at)?
+
+        std.sys.Fs.make_dir_all("/p/libs/sub")?
+        let tree = Input { kind: "tree", name: "/p/libs" }
+        let top = Input { kind: "dir", name: "/p/libs" }
+        let before = (fingerprint(at, tree)?, fingerprint(at, top)?)
+        std.sys.write_text("/p/libs/sub/new.jar", "")?
+        assert fingerprint(at, tree)? != before.0 && fingerprint(at, top)? == before.1
     }
 }
 

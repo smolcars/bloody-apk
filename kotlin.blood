@@ -75,11 +75,18 @@ fn State.pending(old: State, now: State, changes: Changes) -> State {
     }
 }
 
-/// Marks files that were touched while the compiler ran, because it may have read either version.
-fn State.doubt_edited(mut s: State) needs { std.sys.Fs } {
+/// Marks files that were touched while the compiler ran, because it may have read either version. True if there are any.
+fn State.doubt_edited(mut s: State) -> bool needs { std.sys.Fs } {
+    let any = false
     for f in mut s.sources {
-        if (file_stamp(f.path) ?? "") != f.stamp { f.hash = UNKNOWN.clone() }
+        if (file_stamp(f.path) ?? "") != f.stamp {
+            // The stamp too, or the old one coming back would bring the unknown hash with it.
+            f.stamp = UNKNOWN.clone()
+            f.hash = UNKNOWN.clone()
+            any = true
+        }
     }
+    any
 }
 
 /// Every Kotlin and Java file under `dirs`, sorted by path. Reuses the hashes in `old` where the stamp matches.
@@ -90,8 +97,10 @@ fn scan(dirs: [str], old: [Source]) -> Vec<Source> needs { std.sys.Fs } fails { 
     let todo: Vec<str> = [d.clone() for d in dirs if std.sys.Fs.exists(d)?]
     while (try todo.pop()).ok() is .Some(dir) {
         for e in std.sys.Fs.list(dir)? {
+            // Editors' lock files and macOS metadata, which Gradle's default excludes skip too.
+            if e.name.starts_with(".#") || e.name.starts_with("._") { continue }
             let path = std.path.join(dir, e.name)
-            if e.kind is .Dir {
+            if is_dir(path, e.kind)? {
                 todo.push(move path)
             } else if e.name.ends_with(".kt") || e.name.ends_with(".java") {
                 if path.contains("\n") || path.contains("\t") { fail Failed { message: "can't handle a tab or newline in a file name: $path" } }
@@ -110,8 +119,20 @@ fn scan(dirs: [str], old: [Source]) -> Vec<Source> needs { std.sys.Fs } fails { 
 }
 
 fn file_stamp(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let st = std.sys.Fs.stat(path)?
+    let st = target_stat(path)?
     "${st.modified.ns}:${st.len}"
+}
+
+/// `Fs.stat` describes a symbolic link itself, which stays the same when the file behind it changes.
+fn target_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+fn is_dir(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match kind {
+        .Symlink => target_stat(path)?.kind is .Dir
+        _ => kind is .Dir
+    }
 }
 
 /// Changes whenever a classpath entry's contents could have.
@@ -121,7 +142,7 @@ fn classpath_key(entries: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoE
         let todo: Vec<str> = [root.clone()]
         while (try todo.pop()).ok() is .Some(path) {
             if !std.sys.Fs.exists(path)? { continue }
-            if std.sys.Fs.stat(path)?.kind is .Dir {
+            if target_stat(path)?.kind is .Dir {
                 for e in std.sys.Fs.list(path)? { todo.push(std.path.join(path, e.name)) }
             }
             text.push("$path ${file_stamp(path)?}\n")
@@ -170,12 +191,17 @@ fn kotlin(at: Paths) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
 
     let scanned = since(start)
     let ok = worker.ask(request)?
+    let edited = false
     if ok {
-        now.doubt_edited()
+        edited = now.doubt_edited()
         now.save(state_path)?
     }
     let what = if full { "everything" } else { "${changes.modified.len()} changed, ${changes.removed.len()} removed" }
     std.sys.Stdio.eprintln("kotlin: $what of ${now.sources.len()} files, ${if ok { "ok" } else { "failed" }} (${since(start)} ms, $scanned ms before the compiler)")
+    if edited {
+        std.sys.Stdio.eprintln("kotlin: source files changed in the meantime, so once more")
+        return kotlin(at)?
+    }
     ok
 }
 
