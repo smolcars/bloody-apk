@@ -28,6 +28,7 @@ stops and tells you why, so you never get a wrong build.
 | Hilt, and other plugins that change compiled classes | ✅ Works for Hilt, Firebase Performance and test coverage |
 | Turn compiled code into an APK, sign and install it | ✅ Works for debug builds |
 | Build the resources: texts, layouts, images | ✅ Works, but Gradle still does it for some apps, such as those with data binding or navigation graphs, and for layouts in apps with view binding |
+| Run unit tests | ✅ Works with JUnit 4 and Robolectric, but not yet in apps with Hilt or other plugins that change compiled classes |
 | Manifest | Gradle still does this |
 | Apps with more than one module | Works, but Gradle builds all modules other than the app itself, and an edit there recompiles the whole app |
 | Java annotation processors with kapt | Not started |
@@ -71,6 +72,8 @@ blood build -o bloody
 That makes the APK, installs it on the connected phone or emulator and opens the app. Use `build` instead of `run` to only
 make the APK. `debug` is the build variant.
 
+`./bloody test ~/my-app debug` runs the app's unit tests. Add the names of classes to only run those.
+
 The first run takes a while, because it asks Gradle for the setup and compiles everything. Run it again after an edit
 and it does only what changed.
 
@@ -84,6 +87,8 @@ bloody keeps its files in your project's `.gradle/bloody` folder and in `~/.bloo
 - `java.blood` compiles the Java, and `hilt.blood` does the work of Hilt's Gradle plugin with that plugin's own code.
 - `apk.blood` lets Gradle make an APK without your code and resources whenever something else in it changes, such as the
   manifest, and adds the code and resources to it.
+- `unit.blood` compiles the unit tests, again only what changed, and runs them with `jvm/Tests.java` in as many processes as
+  Gradle would.
 - `worker.blood` hands the work to `jvm/Worker.java`, which keeps KSP, the Kotlin compiler and Android's own tools loaded
   between builds. It quits after an hour without work.
 - `jvm/Transform.java` lets plugins such as Hilt's change compiled classes, and `jvm/Hilt.java` generates what connects them.

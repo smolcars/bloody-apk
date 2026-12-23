@@ -1,0 +1,224 @@
+namespace bloody
+
+/// Where everything about the unit tests is: what Gradle says about them in `setup`, and their classes and results.
+fn tests_path(at: Paths, name: str) -> str { std.path.join(at.state, "tests/$name") }
+
+/// What the setup of the tests belongs to. They use much of what is in the base APK.
+fn tests_key(at: Paths) -> str needs { std.sys.Fs } fails { std.sys.IoError, Failed } { hash_of(read_own(base_path(at, "inputs.txt"))?) }
+
+/// Whether Gradle would still say the same about the tests.
+fn has_tests(at: Paths) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Failed } {
+    unchanged(at, tests_path(at, "inputs.txt"), tests_key(at)?)?
+}
+
+/// Lets Gradle say how to compile and run the unit tests, and make the files for them that come from neither compiler.
+fn make_tests(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Failed } {
+    let start = std.sys.Clock.now()
+    let list = tests_path(at, "inputs.txt")
+    std.sys.Fs.remove(list) ?? ()
+    let untracked = read_own("${model_path(at)}.tests")?
+    if !untracked.is_empty() { fail Failed { message: "Gradle couldn't tell what the setup of the tests depends on, so fix this and sync again: $untracked" } }
+    let began = std.sys.Clock.wall()
+    let key = tests_key(at)?
+    gradle(at, ["bloodyTests", "-Pbloody.base=${std.path.join(at.state, "base")}", "--no-configuration-cache"])?
+    let unsupported = read_own(tests_path(at, "unsupported"))?
+    if !unsupported.is_empty() { fail Failed { message: "these unit tests use things that aren't supported yet: $unsupported" } }
+    let stamps = settled(at, tests_path(at, ""), ["inputs"], began)?
+    std.sys.Fs.write_atomic(list, std.bytes.of_str("$key\n${stamps[0]}"))?
+    std.sys.Stdio.eprintln("gradle: setup of the tests, ok (${since(start)} ms)")
+}
+
+/// What `jvm/export.init.gradle` writes in place of the app's own classes.
+const APP: str = "\u{1}app"
+
+/// The values of one kind in what Gradle said, with the app's own classes where they belong.
+fn values(setup: str, kind: str, app: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in setup.lines() {
+        if !l.starts_with("$kind\t") { continue }
+        let value = l[kind.len() + 1..].clone()
+        if value == APP { out.append_move([d.clone() for d in app]) } else { out.push(value.replace(APP, std.text.join(app, ","))) }
+    }
+    move out
+}
+
+/// All the classes of the app itself, except for `R`.
+fn tested_classes(at: Paths, model: Model) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    let out = app_classes(at, model)
+    let more = "set\tclasses=${base_path(at, "classes")}/"
+    for l in read_own(base_path(at, "setup"))?.lines() {
+        if l.starts_with(more) { out.push(l[12..].clone()) }
+    }
+    move out
+}
+
+/// Compiles the unit tests and runs those in the classes called `names`, or all. False when code has errors or a test fails.
+fn check(at: Paths, names: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
+    let start = std.sys.Clock.now()
+    let tests = Paths { state: std.path.join(at.state, "tests"), ..at.clone() }
+    // Like `compile`: until nothing is left to do.
+    while true {
+        if compile(at)? is .Failed { return false }
+        if !has_tests(at)? {
+            make_tests(at)?
+            // That takes a while, in which the app's code can change.
+            continue
+        }
+        let model = read_model(at)?
+        let worker = Worker.of(at, model)?
+        let setup = read_own(tests_path(at, "setup"))?
+        let app = tested_classes(at, model)?
+        let own = Model {
+            kotlin_args: values(setup, "arg", app), classpath: values(setup, "compile", app), kotlin_dirs: values(setup, "dir", [])
+            java_args: values(setup, "javaarg", app), java_classpath: values(setup, "javapath", app)
+            java_dirs: values(setup, "javadir", []), compiler_inputs: values(setup, "read", []), ksp: [], ..model.clone()
+        }
+        let known = app.clone()
+        known.push(res_path(at, "R.jar"))
+        let began = std.sys.Clock.wall()
+        let step = kotlin_step(tests, own, worker, known, began)?
+        // Kotlin doesn't notice when a class in the tests gets another getter from a Java class of the app.
+        // shortcut: any change to the outline of the app's Java recompiles all tests, find the affected ones if that gets slow.
+        let State { sources, .. } = State.parse(read_own(std.path.join(at.state, "kotlin/state.txt"))?)
+        let java = std.text.join(["${s.path} ${s.shape}" for s in sources if s.path.ends_with(".java")], "\n")
+        step.args = hash_of("${step.args}\n$java")
+        let kotlin = step.run(tests, worker)?
+        if kotlin is .Failed { return false }
+        let compiled = compile_java(tests, own, worker, began)?
+        if compiled is .Failed { return false }
+        if !(kotlin is .Unchanged && compiled is .Unchanged && is_synced(at)? && has_base(at)? && has_resources(at)? && has_tests(at)?) { continue }
+        if !join_resources(at, worker)? { return false }
+        break
+    }
+    run_tests(at, names, start)?
+}
+
+/// Puts the app's resources into the file that Robolectric reads them from.
+fn join_resources(at: Paths, worker: Worker) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
+    let assets = tests_path(at, "assets.ap_")
+    if !is_there(assets) { return true }
+    let key = classpath_key([assets.clone(), res_path(at, "linked.ap_")])?
+    let key_path = tests_path(at, "resources.key")
+    if is_there(tests_path(at, "resources.ap_")) && (std.sys.Fs.read_text(key_path) ?? "") == key { return true }
+    std.sys.Fs.remove(key_path) ?? ()
+    let request = std.bytes.Bytes.new()
+    line(mut request, "dest", tests_path(at, "resources.ap_"))
+    line(mut request, "set", "assets=$assets")
+    line(mut request, "set", "resources=${res_path(at, "linked.ap_")}")
+    request.push_str("go\n")
+    let ok = worker.ask(request)?
+    if ok { std.sys.Fs.write_atomic(key_path, std.bytes.of_str(key))? }
+    ok
+}
+
+/// Runs the tests in as many processes as Gradle would, with `jvm/Tests.java`.
+fn run_tests(at: Paths, names: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
+    let runner = tests_path(at, "runner")
+    let source = std.path.join(at.jvm, "Tests.java")
+    let setup = read_own(tests_path(at, "setup"))?
+    let model = read_model(at)?
+    let worker = Worker.of(at, model)?
+    let entries = values(setup, "run", tested_classes(at, model)?)
+    let request = std.bytes.Bytes.new()
+    for d in values(setup, "tests", []) { line(mut request, "set", "tests=$d") }
+    for p in entries { line(mut request, "set", "path=$p") }
+    line(mut request, "dest", tests_path(at, "classes"))
+    request.push_str("go\n")
+    if !worker.ask(request)? { return false }
+    let picked = !names.is_empty()
+    let classes = chosen(read_own(tests_path(at, "classes"))?, names)?
+    // Then JUnit may not be there either.
+    if classes.is_empty() { fail Failed { message: "this project has no unit tests" } }
+
+    let path = std.text.join(entries, ":")
+    let key = hash_of("${hex(std.hash.blake3(std.sys.Fs.read(source)?))}\n$path")
+    if !is_there("$runner/Tests.class") || (std.sys.Fs.read_text(tests_path(at, "runner.key")) ?? "") != key {
+        std.sys.Fs.remove(tests_path(at, "runner.key")) ?? ()
+        let request = std.bytes.Bytes.new()
+        line(mut request, "set", "java=1")
+        line(mut request, "dest", runner)
+        line(mut request, "work", tests_path(at, "runner.tmp"))
+        for a in ["--release", "11", "-nowarn", "-proc:none", "-classpath", path.clone()] { line(mut request, "arg", a) }
+        line(mut request, "src", source)
+        request.push_str("go\n")
+        if !worker.ask(request)? { return false }
+        std.sys.Fs.write_atomic(tests_path(at, "runner.key"), std.bytes.of_str(key))?
+    }
+
+    std.sys.Fs.remove_tree(tests_path(at, "results")) ?? ()
+    // Another name every time, because a process of a run that was killed can still be writing to the last one.
+    let results = tests_path(at, "results/${std.sys.Clock.wall().ns}")
+    std.sys.Fs.make_dir_all(results)?
+    let most = std.text.parse_u64(values(setup, "forks", [])[0]) ?? 1
+    let forks = if classes.len() < most { classes.len() } else { most }
+    std.sys.write_text("$results/classes", std.text.join(classes, "\n"))?
+    let commands: Vec<std.sys.Command> = []
+    for i in 0..forks {
+        let cmd = std.sys.command(values(setup, "java", [])[0])
+        cmd.args = values(setup, "jvm", [])
+        cmd.args.append_move(["-Dorg.gradle.test.worker=${i + 1}", "-classpath", "$path:$runner", "Tests", results.clone(), "$i"])
+        cmd.cwd = values(setup, "folder", [])[0].clone()
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        commands.push(cmd)
+    }
+    let ends = std.sys.run_batch(commands, forks)?
+    let texts = [std.text.from_utf8_lossy(std.sys.Fs.read("$results/$i.txt") ?? []) for i in 0..forks]
+    let done = Results.of(texts)
+    // The numbers can only be trusted when every process says that it got to the end, and when all classes are in them.
+    for i in 0..forks {
+        if !(ends[i].status is .Code { code: 0 }) || !done.open.is_empty() {
+            let at_work = if done.open.is_empty() { "" } else { " while running ${std.text.join(done.open, ", ")}" }
+            fail Failed { message: "a test process stopped$at_work; see what it printed in $results" }
+        }
+    }
+    if done.classes != classes.len() { fail Failed { message: "only ${done.classes} of ${classes.len()} classes with tests have results; see $results" } }
+    let alone = [p.clone() for p in done.parts if !(classes.any { c => p.starts_with("$c$$") })]
+    if picked && !alone.is_empty() { fail Failed { message: "these only run as a part of the class around them, so ask for that one: ${std.text.join(alone, ", ")}" } }
+    std.sys.Stdio.eprintln("tests: ${done.passed + done.failed + done.skipped} in ${done.classes - done.parts.len()} classes, ${done.failed} failed, ${done.skipped} skipped (${since(start)} ms)")
+    done.failed == 0
+}
+
+fn is_called(class: str, name: str) -> bool { class == name || class.ends_with(".$name") }
+
+/// Those of the classes in `found` that have one of these names, with or without the package, or all.
+fn chosen(found: str, names: Vec<str>) -> Vec<str> fails { Failed } {
+    let unknown = [n.clone() for n in names if !(found.lines().any { c => is_called(c, n) })]
+    if !unknown.is_empty() { fail Failed { message: "no tests in classes called ${std.text.join(unknown, ", ")}" } }
+    [c.clone() for c in found.lines() if names.is_empty() || names.any { n => is_called(c, n) }]
+}
+
+/// What the processes with tests wrote down.
+@derive(Eq, Show)
+struct Results {
+    classes: u64
+    passed: u64
+    failed: u64
+    skipped: u64
+    /// The classes that were started but not finished.
+    open: Vec<str>
+    /// The ones that were left to the class around them.
+    parts: Vec<str>
+}
+
+fn Results.of(texts: Vec<str>) -> Results {
+    let r = Results { classes: 0, passed: 0, failed: 0, skipped: 0, open: [], parts: [] }
+    for text in texts {
+        for l in text.lines() {
+            let parts = l.split("\t")
+            match parts[0] {
+                "begin" => r.open.push(parts[1].clone())
+                "end" => {
+                    r.open.retain { c => c != parts[1] }
+                    r.classes += 1
+                }
+                "part" => r.parts.push(parts[1].clone())
+                "passed" => r.passed += 1
+                "failed" => r.failed += 1
+                "skipped" => r.skipped += 1
+                _ => {}
+            }
+        }
+    }
+    move r
+}

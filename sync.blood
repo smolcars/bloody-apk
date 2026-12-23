@@ -81,6 +81,8 @@ fn sync(at: Paths, again: bool = false) needs { std.sys.Process, std.sys.Fs, std
     let more = [Input { kind: "stamp", name: l.clone() } for l in model.local_libraries]
     // Gradle can make compiler arguments from their contents.
     more.append_move([Input { kind: "content", name: p.clone() } for p in model.compiler_inputs])
+    more.append_move(inputs_in("${model_path(at)}.provided")?)
+    for i in more { if i.kind == "process" { warn("what this prints:", i.name) } }
     let stamps = fingerprints(at, more)?
     // The same answers before and after the export mean that it read the same setup, unless a file changed and changed back.
     // The second list can be shorter, because Gradle reads some things only when it has just started.
@@ -134,7 +136,7 @@ fn setup_touched(at: Paths, inputs: [Input], time: std.time.Timestamp) -> bool n
         // the time. Track more there if a setup ever depends on a file that comes and goes.
         let vague = found is .None || (found is .Some(st) && st.kind is .Dir && !deep)
         let ours = i.kind == "dir" || path == at.project || path.starts_with("${at.project}/")
-        !i.kind.starts_with("env") && (ours || !vague) && touched_since(path, time, deep, i.kind == "logic")
+        is_path(i) && (ours || !vague) && touched_since(path, time, deep, i.kind == "logic")
     }
 }
 
@@ -223,7 +225,8 @@ fn capitalize(s: str) -> str {
 
 /// One thing the setup depends on: a `file`'s contents, the `stamp` of a library or folder of classes, the `content` of a file or
 /// everything in a folder, a folder with build `logic`, what kind of `entry` is there, the `layouts` in a folder of resources, the
-/// names in a `dir` or in a whole `tree`, an `env` variable, or all `envs` that start with `name`.
+/// names in a `dir` or in a whole `tree`, those of the folders in it that are `filled`, an `env` variable, or all `envs` that start with
+/// `name`. What a `process` answers can't be tracked.
 @derive(Eq, Show)
 pub struct Input {
     pub kind: str
@@ -231,6 +234,12 @@ pub struct Input {
 }
 
 /// `name` relative to the project, as Gradle reports it, or already absolute.
+fn is_path(i: Input) -> bool { !i.kind.starts_with("env") && i.kind != "process" }
+
+fn warn(what: str, name: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("sync: warning: can't track $what $name; run `bloody sync` when it changes")
+}
+
 fn input_file(at: Paths, i: Input) -> str { std.path.normalize(std.path.join(at.project, i.name)) }
 
 /// The input's current state. Variables are hashed because they can hold secrets.
@@ -250,6 +259,7 @@ fn fingerprint(at: Paths, i: Input) -> str needs { std.sys.Fs, std.sys.Env } fai
         all.sort()
         return hex(std.hash.blake3(std.bytes.of_str(std.text.join(all, "\n"))))
     }
+    if i.kind == "process" { return "" }
     let path = input_file(at, i)
     let .Some(st) = (try target_stat(path)).ok() else { return "missing" }
     if i.kind == "entry" { return if st.kind is .Dir { "folder" } else { "file" } }
@@ -259,6 +269,11 @@ fn fingerprint(at: Paths, i: Input) -> str needs { std.sys.Fs, std.sys.Env } fai
     if i.kind == "layouts" {
         let folders = [std.path.join(path, e.name) for e in std.sys.Fs.list(path)? if e.name.starts_with("layout")]
         return classpath_key(folders)?
+    }
+    if i.kind == "filled" {
+        let folders = [e.name.clone() for e in std.sys.Fs.list(path)? if (std.sys.Fs.list(std.path.join(path, e.name)) ?? []).len() > 0]
+        folders.sort()
+        return hash_of(std.text.join(folders, "\n"))
     }
     if (i.kind == "file") == (st.kind is .Dir) { return "replaced" }
     if i.kind == "file" { return hex(std.hash.blake3(std.sys.Fs.read(path)?)) }
@@ -326,9 +341,7 @@ fn report_inputs(html: str, mark: str) -> Vec<Input> needs { std.sys.Stdio } fai
                 // These come from files and variables already tracked, from the JVM, or from plugins' own code.
                 "Gradle property" | "system property" | "system properties prefixed by" | "system properties" => continue
                 w => {
-                    if !w.starts_with("value from custom source") {
-                        std.sys.Stdio.eprintln("sync: warning: can't track $w $name; run `bloody sync` when it changes")
-                    }
+                    if !w.starts_with("value from custom source") { warn(w, name) }
                     continue
                 }
             }

@@ -1,6 +1,7 @@
 // Writes what `bloody` needs to know about one Android variant to a JSON file.
 // Usage: gradlew -I export.init.gradle -Pbloody.variant=V -Pbloody.out=FILE bloodyExport
 // `-Pbloody.base=DIR bloodyBase` instead makes the variant's APK without the app's own code and resources, which `bloody` then adds.
+// `-Pbloody.base=DIR bloodyTests` says how to compile and run its unit tests, in the folder `tests` next to that.
 import groovy.json.JsonOutput
 
 def top = gradle
@@ -27,6 +28,33 @@ def variants = [:]
 
 // Lands in the configuration cache report, so `bloody` can tell its own report from the others.
 if (System.getProperty('bloody.mark')) System.getenv(System.getProperty('bloody.mark'))
+
+// The variables and files that anything gets through Gradle's providers. The configuration cache report leaves out what is only read once
+// tasks run.
+def provided = Collections.synchronizedSet([] as LinkedHashSet)
+if (!System.getProperty('bloody.mark')) {
+    def running = false
+    gradle.taskGraph.whenReady { running = true }
+    // Gradle has no official way to hear about them, so this puts a listener in front of its own and then makes sure that it works.
+    def factory = gradle.services.get(org.gradle.api.internal.provider.ValueSourceProviderFactory)
+    def field = factory.class.getDeclaredField('valueListener')
+    field.accessible = true
+    def own = field.get(factory)
+    field.set(factory, { value, source ->
+        def how = value.valueSourceParameters
+        switch (value.valueSourceType.simpleName) {
+            // Scripts can leave out the name, to go on with a default.
+            case 'EnvironmentVariableValueSource': if (how.variableName.present) provided << ['env', how.variableName.get()]; break
+            case 'EnvironmentVariablesPrefixedByValueSource': provided << ['envs', how.prefix.getOrElse('')]; break
+            case ['FileTextValueSource', 'FileBytesValueSource']: if (how.file.present) provided << ['file', how.file.get().asFile.path]; break
+            // Before that, it is in the report. The rest of the command could be a secret.
+            case 'ProcessOutputValueSource': if (running) provided << ['process', how.commandLine.get()[0]]
+        }
+        own.valueObtained(value, source)
+    } as org.gradle.api.internal.provider.ValueSourceProviderFactory.ValueListener)
+    gradle.services.get(org.gradle.api.provider.ProviderFactory).environmentVariable('HOME').orNull
+    if (!provided.remove(['env', 'HOME'])) throw new GradleException("bloody doesn't know this version of Gradle well enough to notice everything that build scripts read")
+}
 
 gradle.beforeProject { p ->
     p.pluginManager.withPlugin('com.android.application') {
@@ -56,7 +84,8 @@ gradle.projectsEvaluated {
         void visitFileTree(File folder, org.gradle.api.tasks.util.PatternSet patterns, org.gradle.api.internal.file.FileTreeInternal tree) { trees << folder }
         void visitFileTreeBackedByFile(File file, org.gradle.api.internal.file.FileTreeInternal tree, org.gradle.api.internal.file.collections.FileSystemMirroringFileTree source) {}
     }
-    ([v.compileConfiguration, v.runtimeConfiguration] + app.configurations.findAll { it.name =~ /^ksp|[aA]nnotationProcessor/ }).each {
+    def tested = ["${wanted}UnitTestCompileClasspath", "${wanted}UnitTestRuntimeClasspath"]*.toString()
+    ([v.compileConfiguration, v.runtimeConfiguration] + app.configurations.findAll { it.name =~ /^ksp|[aA]nnotationProcessor/ || it.name in tested }).each {
         it.allDependencies.withType(FileCollectionDependency).each { it.files.visitStructure(folders) }
     }
     def logic = [new File(root.projectDir, 'buildSrc')]
@@ -78,6 +107,11 @@ gradle.projectsEvaluated {
     def visit
     visit = { task -> if (seen.add(task)) task.taskDependencies.getDependencies(task).each { visit(it) } }
 
+    def providedInputs = {
+        def made = seen.collectMany { it.outputs.files.files } + [new File(props['bloody.build'])]
+        provided.toList().findAll { kind, name -> kind != 'file' || !under(new File(name), made) }.collect { kind, name -> "$kind\t$name" }
+    }
+
     // The files and the whole folders in a collection.
     def seenFiles = [] as Set
     def everything = new org.gradle.api.internal.file.FileCollectionStructureVisitor() {
@@ -96,6 +130,16 @@ gradle.projectsEvaluated {
     def extras = { task, except, roots ->
         def skipped = except.findAll { it.directory } + task.outputs.files.files + [new File(gradle.gradleUserHomeDir, 'caches'), new File(props['bloody.build'])]
         (reads(task) - except - roots).findAll { !under(it, skipped) && !(under(it, roots) && it.name =~ /\.(kts?|java)$/) }*.path
+    }
+
+    // Files that compiler arguments name, such as Compose's list of stable classes. Gradle doesn't notice when that changes, but the
+    // compiler does read it.
+    def mentioned = { list ->
+        list.collectMany { arg ->
+            // These can also be part of a file's name.
+            def cuts = [-1] + arg.findIndexValues { it in [',', '='] }*.intValue() + [arg.length()]
+            cuts.collectMany { from -> cuts.findAll { it > from }.collect { arg.substring(from + 1, it) } }
+        }.unique().findAll { it.startsWith('/') && new File(it).file && !under(new File(it), [new File(gradle.gradleUserHomeDir, 'caches')]) }
     }
 
     // The files of the libraries to compile with, an empty line and those to run with. Gradle's download cache has another path
@@ -120,6 +164,19 @@ gradle.projectsEvaluated {
     // Gradle only tells the compile's arguments and sources once KSP is done. Its result isn't needed, so KSP has nothing to do then.
     if (!props['bloody.base']) kspProvider?.configure { it.actions = [] }
 
+    // The compiler arguments of a Kotlin task without its classpath, output and sources, and those sources.
+    def argsOfKotlin = { kt ->
+        def cl = kt.class.classLoader
+        def ctx = cl.loadClass('org.jetbrains.kotlin.gradle.plugin.KotlinCompilerArgumentsProducer$CreateCompilerArgumentsContext').Companion.default
+        def argsObj = kt.createCompilerArguments(ctx)
+        // The project's own compiler flags share this list with the source files.
+        def sources = (kt.sources.files + kt.javaSources.files)*.path as Set
+        argsObj.freeArgs = argsObj.freeArgs.findAll { !(it in sources) }
+        argsObj.destination = null
+        argsObj.classpath = null
+        [cl.loadClass('org.jetbrains.kotlin.compilerRunner.ArgumentUtils').convertArgumentsToStringList(argsObj), sources]
+    }
+
     app.tasks.register('bloodyExport') { t ->
         // BuildConfig and R.jar come from Gradle until bloody builds them itself.
         t.dependsOn {
@@ -137,16 +194,8 @@ gradle.projectsEvaluated {
                 if (path == rJar(compileR).path) return props['bloody.res'] + '/compile-R.jar'
                 ksp && path.startsWith(gradleKsp) ? props['bloody.ksp'] + '/' + path.substring(gradleKsp.length()) : path
             }
-            def cl = kt.class.classLoader
-            def ctx = cl.loadClass('org.jetbrains.kotlin.gradle.plugin.KotlinCompilerArgumentsProducer$CreateCompilerArgumentsContext').Companion.default
-            def argsObj = kt.createCompilerArguments(ctx)
-            // The project's own compiler flags share this list with the source files.
-            def sources = (kt.sources.files + kt.javaSources.files)*.path as Set
+            def (args, sources) = argsOfKotlin(kt)
             def ownSources = sources.findAll { !ksp || !it.startsWith(gradleKsp) }
-            argsObj.freeArgs = argsObj.freeArgs.findAll { !(it in sources) }
-            argsObj.destination = null
-            argsObj.classpath = null
-            def args = cl.loadClass('org.jetbrains.kotlin.compilerRunner.ArgumentUtils').convertArgumentsToStringList(argsObj)
 
             def javac = javaProvider.get()
             def javaArgs = argsOf(javac)
@@ -171,9 +220,10 @@ gradle.projectsEvaluated {
                 found.flatten().collect { it.asFile.path }.unique()
             }
             def out = v.outputs.first()
-            // KSP reads the same folders as Kotlin, except for its own output.
+            // KSP reads the same folders as Kotlin, except for its own output and in some versions the folder `kotlin` of a variant.
             def own = (dirs('kotlin') + dirs('java')).unique()
-            def kotlinDirs = ksp ? ksp.javaSourceRoots.files*.path.unique() : own
+            def kspDirs = ksp ? ksp.javaSourceRoots.files*.path.unique() : []
+            def kotlinDirs = (kspDirs + own).unique().findAll { !ksp || !"$it/".startsWith(gradleKsp) }
 
             // Anything here could change what is compiled in a way `bloody` wouldn't notice.
             def unsupported = [v.compileConfiguration, v.runtimeConfiguration].collectMany { it.incoming.resolutionResult.allComponents*.id }.unique()
@@ -212,13 +262,6 @@ gradle.projectsEvaluated {
             def compilers = [kt, kspProvider?.get(), javac].findAll()
             def tracked = kt.libraries.files + javac.classpath.files + (javac.options.annotationProcessorPath?.files ?: []) + processors.collect { new File(it) } + generated
 
-            // Such as Compose's list of stable classes. Gradle doesn't notice when that changes, but the compiler does read it.
-            def mentioned = args.collectMany { arg ->
-                // These can also be part of a file's name.
-                def cuts = [-1] + arg.findIndexValues { it in [',', '='] }*.intValue() + [arg.length()]
-                cuts.collectMany { from -> cuts.findAll { it > from }.collect { arg.substring(from + 1, it) } }
-            }.unique().findAll { it.startsWith('/') && new File(it).file && !under(new File(it), [new File(gradle.gradleUserHomeDir, 'caches')]) }
-
             def kspLines = []
             if (ksp) {
                 ['ModuleName', 'LanguageVersion', 'ApiVersion', 'JvmTarget', 'JvmDefaultMode', 'ProjectBaseDir', 'JdkHome',
@@ -226,7 +269,7 @@ gradle.projectsEvaluated {
                     def p = name.uncapitalize()
                     if (ksp.hasProperty(p) && ksp."$p".present) kspLines << "set\t$name=${ksp."$p".get()}"
                 }
-                kotlinDirs.each { kspLines << "set\tJavaSourceRoots=$it" }
+                kspDirs.each { kspLines << "set\tJavaSourceRoots=$it" }
                 ksp.libraries.files*.path.collect(ours).each { kspLines << "set\tLibraries=$it" }
                 ksp.processorOptions.get().each { k, o -> kspLines << "set\tProcessorOptions=$k=$o" }
                 kspProvider.get().kspClasspath.files.each { kspLines << "jar\t$it" }
@@ -267,14 +310,14 @@ gradle.projectsEvaluated {
                 unfinished: unfinished,
                 unsupported: unsupported,
                 java_home: System.getProperty('java.home'),
-                android_tools: ['tools.r8.D8', 'zipflinger.ZipArchive', 'signflinger.SignedApk', 'apksig.ApkSigner']
-                    .collect { v.class.classLoader.loadClass("com.android.$it").protectionDomain.codeSource.location.toURI().path }.unique(),
+                android_tools: ['com.android.tools.r8.D8', 'com.android.zipflinger.ZipArchive', 'com.android.signflinger.SignedApk', 'com.android.apksig.ApkSigner', 'org.objectweb.asm.ClassReader']
+                    .collect { v.class.classLoader.loadClass(it).protectionDomain.codeSource.location.toURI().path }.unique(),
                 adb: app.extensions.getByName('androidComponents').sdkComponents.adb.get().asFile.path,
                 build_tools: buildTools*.path,
                 build_tools_api: api*.path,
                 kotlin_args: args,
                 classpath: kt.libraries.files*.path.collect(ours),
-                compiler_inputs: (compilers.collectMany { extras(it, tracked, scanned + javaDirs) } + mentioned).unique().sort(),
+                compiler_inputs: (compilers.collectMany { extras(it, tracked, scanned + javaDirs) } + mentioned(args)).unique().sort(),
                 java_args: javaArgs,
                 java_dirs: javaDirs*.path.collect(ours),
                 java_classpath: javac.classpath.files*.path.collect(ours) - kt.destinationDirectory.get().asFile.path,
@@ -287,7 +330,20 @@ gradle.projectsEvaluated {
                 gradle_classes: kt.destinationDirectory.get().asFile.path,
             ]
             new File(props['bloody.out']).text = JsonOutput.prettyPrint(JsonOutput.toJson(model))
+            new File(props['bloody.out'] + '.provided').text = providedInputs().join('\n')
         }
+    }
+
+    // Gradle only notes what the settings of tests are made from when it looks at them, and `assemble` doesn't.
+    def testName = "test${cap}UnitTest".toString()
+    if (System.getProperty('bloody.mark')) gradle.taskGraph.whenReady {
+        def problem = ''
+        try {
+            if (app.tasks.names.contains(testName)) app.tasks.named(testName).get().with { visit(it); allJvmArgs; environment }
+        } catch (Exception e) {
+            problem = "$e"
+        }
+        new File(props['bloody.out'] + '.tests').text = problem
     }
 
     if (!props['bloody.base']) return
@@ -317,6 +373,30 @@ gradle.projectsEvaluated {
     pkg.configure {
         def all = app.files(it.dexFolders.from.toArray())
         it.dexFolders.setFrom(all.filter { f -> !under(f, mergeProjectDex.get().outputs.files.files) })
+    }
+
+    def madeBy = { tasks -> tasks.collectMany { it.outputs.files.files } + [new File(gradle.gradleUserHomeDir, 'caches'), new File(props['bloody.build'])] }
+    // Takes the app's resources out of a file with more in it.
+    def linked = { link.get().linkedResourcesOutputDir.get().asFile.listFiles().find { it.name.endsWith('.ap_') } }
+    def withoutResources = { File from, File to ->
+        to.parentFile.mkdirs()
+        to.bytes = from.bytes
+        def zip = v.class.classLoader.loadClass('com.android.zipflinger.ZipArchive').getConstructor(java.nio.file.Path).newInstance(to.toPath())
+        new java.util.zip.ZipFile(linked()).withCloseable { it.entries().each { e -> zip.delete(e.name) } }
+        zip.close()
+    }
+
+    // What the other modules in these are made from.
+    def readsOfModules = { configurations ->
+        def found = []
+        // `seen` misses the tasks whose files are converted on their way here.
+        def states = gradle.services.get(org.gradle.api.internal.project.ProjectStateRegistry)
+        gradle.taskGraph.allTasks.findAll { it.project != app }.groupBy { it.project }.each { module, tasks ->
+            states.stateFor(module).applyToMutableState { tasks.each { found.addAll(reads(it)) } }
+        }
+        // A module can also hold a finished library, which no task makes.
+        configurations.each { found.addAll(it.incoming.artifactView { view -> view.lenient(true); view.componentFilter(isModule) }.files.files) }
+        found
     }
 
     app.tasks.register('bloodyBase') { t ->
@@ -364,8 +444,7 @@ gradle.projectsEvaluated {
             // `bloody` replaces these when a resource changes.
             def res = new File(props['bloody.res'])
             res.mkdirs()
-            def ap = link.get().linkedResourcesOutputDir.get().asFile.listFiles().find { it.name.endsWith('.ap_') }
-            ['compile-R.jar': rJar(compileR), 'R.jar': rJar(link), 'linked.ap_': ap].each { name, f ->
+            ['compile-R.jar': rJar(compileR), 'R.jar': rJar(link), 'linked.ap_': linked()].each { name, f ->
                 def to = new File(res, name)
                 // Whatever uses an unchanged one shouldn't have to do its work again.
                 if (!to.exists() || to.bytes != f.bytes) to.bytes = f.bytes
@@ -381,10 +460,7 @@ gradle.projectsEvaluated {
                 lines << "set\tclasses=$copy"
             }
             lines << "set\tbase=$base/app.apk"
-            app.copy { from(apks[0]); into(base); rename { 'app.apk' } }
-            def zip = v.class.classLoader.loadClass('com.android.zipflinger.ZipArchive').getConstructor(java.nio.file.Path).newInstance(new File(base, 'app.apk').toPath())
-            new java.util.zip.ZipFile(ap).withCloseable { it.entries().each { e -> zip.delete(e.name) } }
-            zip.close()
+            withoutResources(apks[0], new File(base, 'app.apk'))
             lines << "set\tmin=${params.minSdkVersion.get()}"
             params.desugarBootclasspath.files.each { lines << "set\tboot=$it" }
             params.desugarClasspath.files.each { lines << "set\tlibrary=$it" }
@@ -445,13 +521,7 @@ gradle.projectsEvaluated {
                 // View binding only looks at layouts, which Gradle keeps making.
                 if (!(task in makers) && task != pkg.get() && !(task.name == "dataBindingGenBaseClasses$cap" && !task.project.android.buildFeatures.dataBinding) && input.any { under(it, parts) }) slow << "$task.path"
             }
-            // What the other modules are made from. `seen` misses the tasks whose files are converted on their way here.
-            def states = gradle.services.get(org.gradle.api.internal.project.ProjectStateRegistry)
-            gradle.taskGraph.allTasks.findAll { it.project != app }.groupBy { it.project }.each { module, tasks ->
-                states.stateFor(module).applyToMutableState { tasks.each { found.addAll(reads(it)) } }
-            }
-            // A module can also hold a finished library, which no task makes.
-            [v.compileConfiguration, v.runtimeConfiguration].each { found.addAll(it.incoming.artifactView { view -> view.lenient(true); view.componentFilter(isModule) }.files.files) }
+            found.addAll(readsOfModules([v.compileConfiguration, v.runtimeConfiguration]))
             // These leave it to CMake to find out what changed.
             unsupported.addAll(gradle.taskGraph.allTasks.findAll { it.class.name.contains('ExternalNativeBuild') }.collect { "C or C++ code built by $it.path" })
             def resFolders = [] as TreeSet
@@ -500,19 +570,103 @@ gradle.projectsEvaluated {
             found.addAll(resFolders.collect { new File(it, 'navigation') })
             if (slow) found.addAll(readers.collectMany { reads(it) })
 
-            def made = seen.collectMany { it.outputs.files.files } + [new File(gradle.gradleUserHomeDir, 'caches'), new File(props['bloody.build'])]
+            def made = madeBy(seen)
             resFolders.removeAll { under(it, made) }
             def glances = resFolders.collectMany {
                 (app.tasks.named("merge${cap}Resources").get().viewBindingEnabled.get() ? ["layouts\t$it"] : []) +
-                    (languages ? ["dir\t$it", "stamp\t$it/resources.properties"] : [])
+                    (languages ? ["filled\t$it", "stamp\t$it/resources.properties"] : [])
             }
-            new File(base, 'inputs').text = (found.findAll { !under(it, made) }.collect { "stamp\t$it" } + glances).join('\n')
+            new File(base, 'inputs').text = (found.findAll { !under(it, made) }.collect { "stamp\t$it" } + glances + providedInputs()).join('\n')
             new File(base, 'folders').text = resFolders.collect { "stamp\t$it" }.join('\n')
             new File(base, 'resources').text = slow ? '' : recipe.collect { "set\t$it\n" }.join('')
             new File(base, 'slow').text = slow.join('; ')
             new File(base, 'jars').text = jars()
             new File(base, 'unsupported').text = unsupported.join('; ')
             new File(base, 'setup').text = lines.collect { it + '\n' }.join('')
+        }
+    }
+
+    def testNames = [testName, "compile${cap}UnitTestKotlin", "compile${cap}UnitTestJavaWithJavac"]
+    if (named(testNames).size() != 3) return
+    def (test, testKotlin, testJava) = named(testNames)
+    def testKsp = named(["ksp${cap}UnitTestKotlin"])[0]
+    [testKotlin, testJava, testKsp].findAll()*.configure { it.enabled = false }
+
+    app.tasks.register('bloodyTests') { t ->
+        def more = []
+        t.dependsOn {
+            visit(app.tasks.named("assemble$cap").get())
+            def before = seen.toList()
+            visit(test.get())
+            more = seen - before
+            test.get().taskDependencies.getDependencies(test.get())
+        }
+        t.doLast {
+            def dir = new File(base.parentFile, 'tests')
+            dir.mkdirs()
+            new File(dir, 'setup').delete()
+            def unsupported = []
+            def run = test.get(), kt = testKotlin.get(), javac = testJava.get()
+            def kotlinOut = kt.destinationDirectory.get().asFile, javaOut = javac.destinationDirectory.get().asFile
+            def bundles = named(["bundle${cap}ClassesToRuntimeJar", "bundle${cap}ClassesToCompileJar"]).collectMany { it.get().outputs.files.files }*.path
+            def config = named(["generate${cap}UnitTestConfig"]).collectMany { it.get().outputs.files.files }[0]
+            // Stands for the app's own classes. No option can have it in it.
+            def own = '\u0001app'
+            def ours = [(rJar(compileR).path): props['bloody.res'] + '/compile-R.jar', (rJar(link).path): props['bloody.res'] + '/R.jar',
+                (kotlinOut.path): "$dir/kotlin/classes", (javaOut.path): "$dir/java/classes"] + bundles.collectEntries { [it, own] }
+            if (config) ours[config.path] = "$dir/config"
+            def paths = { some -> some.collect { ours[it.path] ?: it.path } }
+
+            def (args, sources) = argsOfKotlin(kt)
+            bundles.each { b -> args = args.collect { it.startsWith('-Xfriend-paths=') ? it.replace(b, own) : it } }
+            def sourceDirs = [kt.sources, kt.javaSources].collectMany { partsOf(it) }.unique()
+            def tracked = kt.libraries.files + javac.classpath.files + (javac.options.annotationProcessorPath?.files ?: [])
+            def lines = [args.collect { "arg\t$it" }, paths(kt.libraries.files).collect { "compile\t$it" }, sourceDirs.collect { "dir\t$it" },
+                ([kt, javac].collectMany { extras(it, tracked, sourceDirs) } + mentioned(args)).unique().collect { "read\t$it" }, partsOf(javac.source).collect { "javadir\t$it" },
+                argsOf(javac).collect { "javaarg\t$it" }, paths(javac.classpath.files - kotlinOut).collect { "javapath\t$it" },
+                paths(run.testClassesDirs.files).collect { "tests\t$it" }, paths(run.classpath.files).collect { "run\t$it" }, run.allJvmArgs.collect { "jvm\t$it" },
+                ["java\t${run.javaLauncher.get().executablePath}", "folder\t$run.workingDir", "forks\t$run.maxParallelForks"]].flatten()*.toString()
+            if (lines.any { it =~ /[\r\n]/ }) unsupported << 'an option with a line break'
+
+            if (testKsp && !testKsp.get().kspConfig.processorClasspath.empty) unsupported << 'KSP'
+            if (transform?.get()?.visitorsList?.get()) unsupported << 'plugins that change compiled classes'
+            if (run.testFramework.class.simpleName - '_Decorated' != 'JUnitTestFramework') unsupported << 'something other than JUnit 4'
+            else if (run.options.includeCategories || run.options.excludeCategories) unsupported << 'categories'
+            // Stored by `bloody`, these could give away a secret.
+            def inherited = org.gradle.internal.jvm.Jvm.&getInheritableEnvironmentVariables
+            if (inherited(run.environment.collectEntries { k, value -> [(k): value as String] }) != inherited(System.getenv())) unsupported << 'environment variables'
+            if (run.forkEvery) unsupported << 'forkEvery'
+            if (run.actions.size() > 1) unsupported << 'extra steps before or after them'
+            if ([kt, javac, run].any { it.onlyIf.specs.size() > 1 } || !run.enabled) unsupported << 'conditions on their tasks'
+            def chosen = Test.getDeclaredField('patternSet')
+            chosen.accessible = true
+            if (chosen.get(run).with { it.includes || it.excludes || it.includeSpecs || it.excludeSpecs } || run.filter.includePatterns || run.filter.excludePatterns || !run.scanForTestClasses) unsupported << 'choosing some of them'
+            if (!kt.includes.containsAll(['**/*.kt', '**/*.kts']) || javac.includes || [kt.sourceFileFilter, javac.patternSet].any { it.excludes || it.excludeSpecs || it.includeSpecs }) unsupported << 'including or excluding single source files'
+            if ((sources + javac.source.files*.path).any { !under(new File(it), sourceDirs) }) unsupported << 'source files outside of folders'
+            if (javac.source.files*.path as Set != sources.findAll { it.endsWith('.java') }) unsupported << 'Java files that the Kotlin compile does not see'
+            if (run.testClassesDirs.files.any { it.exists() && !(it in [kotlinOut, javaOut]) }) unsupported << 'classes that neither compiler made'
+
+            // Tells Robolectric where the resources are, which `bloody` adds to the rest of this file.
+            new File(dir, 'config').deleteDir()
+            if (config) {
+                app.copy { from(config); into("$dir/config") }
+                def file = new File(dir, 'config/com/android/tools/test_config.properties')
+                def settings = new Properties()
+                file.withInputStream { settings.load(it) }
+                withoutResources(new File(app.projectDir, settings.android_resource_apk), new File(dir, 'assets.ap_'))
+                settings.android_resource_apk = "$dir/resources.ap_".toString()
+                file.withOutputStream { settings.store(it, null) }
+            }
+
+            def configurations = app.configurations.findAll { it.name in tested }
+            unsupported.addAll(configurations.collectMany { it.incoming.resolutionResult.allComponents*.id }.unique()
+                .findAll { isModule(it) && it.build.buildPath != ':' }.collect { "code from the included build $it.build.buildPath" })
+            def found = ((more - [run, kt, javac, testKsp?.get()]).findAll { it.project == app }.collectMany { reads(it) } + readsOfModules(configurations) + configurations.collectMany { downloads(it) }) as TreeSet
+            def made = madeBy(seen)
+            new File(dir, 'inputs').text = (found.findAll { !under(it, made) }.collect { "stamp\t$it" } + providedInputs()).join('\n')
+            new File(dir, 'jars').text = jars()
+            new File(dir, 'unsupported').text = unsupported.join('; ')
+            new File(dir, 'setup').text = lines.collect { it + '\n' }.join('')
         }
     }
 }

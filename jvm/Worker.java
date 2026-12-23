@@ -23,6 +23,7 @@ import java.io.BufferedWriter;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.ObjectOutputStream;
 import java.io.PrintStream;
 import java.io.StringReader;
@@ -87,6 +88,11 @@ import org.jetbrains.kotlin.buildtools.api.jvm.ClassSnapshotGranularity;
 import org.jetbrains.kotlin.buildtools.api.jvm.JvmPlatformToolchain;
 import org.jetbrains.kotlin.buildtools.api.jvm.operations.JvmClasspathSnapshottingOperation;
 import org.jetbrains.kotlin.buildtools.api.jvm.operations.JvmCompilationOperation;
+import org.objectweb.asm.AnnotationVisitor;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 
 /**
  * Keeps the Kotlin compiler loaded between builds. Args: SOCKET IMPL_CLASSPATH.
@@ -143,6 +149,8 @@ public final class Worker {
         try {
             if (request.settings.containsKey("link")) ok = resources(request, out);
             else if (request.settings.containsKey("base")) ok = pack(request, out);
+            else if (request.settings.containsKey("assets")) ok = join(request);
+            else if (request.settings.containsKey("tests")) ok = find(request);
             else if (request.settings.containsKey("java")) ok = (!request.settings.containsKey("aggregated") || aggregate(request, out)) && java(request, out);
             else ok = request.ksp.isEmpty() ? compile(kotlin, request, out) : generate(request, out);
         } catch (Exception | LinkageError e) {
@@ -159,7 +167,7 @@ public final class Worker {
         boolean full;
         final List<String> args = new ArrayList<>();
         final List<Path> sources = new ArrayList<>();
-        /** The jars with the app's own {@code R}. A change to anything else on the classpath comes with "full". */
+        /** The jar with the app's own {@code R}, and for its tests its classes too. A change to anything else on the classpath comes with "full". */
         final List<Path> own = new ArrayList<>();
         final List<File> modified = new ArrayList<>(), removed = new ArrayList<>();
         /** KSP's jars. Without any, this is a Kotlin compile. */
@@ -217,16 +225,36 @@ public final class Worker {
         Path running = r.work.resolveSibling("running");
         boolean full = r.full || Files.exists(running);
         if (full && !r.full) out.write("the last compile didn't finish cleanly, so everything is recompiled\n");
-        // Kotlin finds the code that used a member of R's classes, but not always the code that used a class that is gone.
-        List<String> classes = new ArrayList<>();
-        for (Path jar : r.own) try (ZipFile zip = new ZipFile(jar.toFile())) { zip.stream().forEach(e -> classes.add(e.getName())); }
-        Path last = r.work.resolveSibling("R.txt");
-        full |= !Files.exists(last) || !Files.readAllLines(last).equals(classes);
+        // Kotlin finds the code that used a member of these classes, but not always the code that used a class that is gone.
+        Map<String, String> classes = new TreeMap<>();
+        for (Path entry : r.own) for (var file : files(entry).entrySet()) {
+            // No other code can use the ones without a name.
+            if (file.getKey().endsWith(".class") && !file.getKey().matches(".*\\$\\d+\\.class")) classes.put(file.getKey(), hash(file.getValue().call()));
+        }
+        Path last = r.work.resolveSibling("own.txt");
+        Map<String, String> old = new TreeMap<>();
+        if (!full && Files.exists(last)) for (String line : Files.readAllLines(last)) old.put(line.split("\t")[0], line.split("\t", 2)[1]);
+        full |= !Files.exists(last) || !classes.keySet().containsAll(old.keySet());
+        if (!full) {
+            // Nor code that only gives the full name of something. So every file with the name of a changed class in it counts as changed, or
+            // that of its package when the class only stands for what is outside of classes in Kotlin.
+            Set<String> names = new TreeSet<>();
+            for (Path entry : r.own) for (var file : files(entry).entrySet()) {
+                String name = file.getKey();
+                if (!classes.containsKey(name) || classes.get(name).equals(old.get(name))) continue;
+                names.add(name.replaceAll(isLoose(file.getValue().call()) ? "[^/]*$" : "(\\$.*)?\\.class$", "").replace('/', '.'));
+            }
+            for (Path source : names.isEmpty() ? List.<Path>of() : r.sources) {
+                String code = Files.readString(source).replaceAll("(?m)^\\s*(package|import)\\b.*$", "").replace("`", "");
+                if (!r.modified.contains(source.toFile()) && hasAny(code, names)) r.modified.add(source.toFile());
+            }
+        }
         Files.writeString(running, "");
         try (KotlinToolchains.BuildSession session = kotlin.createBuildSession()) {
             List<Path> snapshots = new ArrayList<>();
-            for (Path jar : r.own) {
-                var op = jvm.classpathSnapshottingOperationBuilder(jar);
+            for (Path entry : r.own) {
+                if (!Files.exists(entry)) continue;
+                var op = jvm.classpathSnapshottingOperationBuilder(entry);
                 op.set(JvmClasspathSnapshottingOperation.GRANULARITY, ClassSnapshotGranularity.CLASS_MEMBER_LEVEL);
                 // The default, but Kotlin before 2.3.20 needs to be told.
                 op.set(JvmClasspathSnapshottingOperation.PARSE_INLINED_LOCAL_CLASSES, true);
@@ -248,10 +276,42 @@ public final class Worker {
             var result = session.executeOperation(op.build(), kotlin.createInProcessExecutionPolicy(), new ClientLogger(out));
             boolean ok = result == CompilationResult.COMPILATION_SUCCESS;
             if (!r.present()) return false;
-            if (ok) Files.write(last, classes);
+            if (ok) write(last, classes.entrySet().stream().map(e -> e.getKey() + "\t" + e.getValue() + "\n").collect(Collectors.joining()).getBytes(StandardCharsets.UTF_8));
             if (ok || result == CompilationResult.COMPILATION_ERROR) Files.delete(running);
             return ok;
         }
+    }
+
+    /** Whether any of these full names could be in some Kotlin code, where one can go on in the next line, after a comment. */
+    static boolean hasAny(String code, Set<String> names) {
+        return names.stream().anyMatch(name -> Stream.of(name.split("\\.")).allMatch(code::contains));
+    }
+
+    /** Whether Kotlin made this class for functions, properties and other names that a file has outside of its classes. */
+    static boolean isLoose(byte[] type) {
+        int[] kind = {1};
+        new ClassReader(type).accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override public AnnotationVisitor visitAnnotation(String name, boolean visible) {
+                return !name.equals("Lkotlin/Metadata;") ? null : new AnnotationVisitor(Opcodes.ASM9) {
+                    @Override public void visit(String key, Object value) { if (key.equals("k")) kind[0] = (Integer) value; }
+                };
+            }
+        }, ClassReader.SKIP_CODE);
+        // 1 is a normal class and 3 a helper that no code can name.
+        return kind[0] != 1 && kind[0] != 3;
+    }
+
+    /** Adds the app's resources to its assets, for tests with Robolectric. */
+    static boolean join(Request r) throws IOException {
+        Path file = r.dest.resolveSibling(r.dest.getFileName() + ".new");
+        Files.copy(Path.of(r.setting("assets")), file, StandardCopyOption.REPLACE_EXISTING);
+        try (ZipArchive zip = new ZipArchive(file)) {
+            ZipSource resources = new ZipSource(Path.of(r.setting("resources")));
+            for (String name : resources.entries().keySet()) resources.select(name, name);
+            zip.add(resources);
+        }
+        Files.move(file, r.dest, StandardCopyOption.REPLACE_EXISTING);
+        return true;
     }
 
     /** Adds what the Hilt plugin generates to the Java files to compile. */
@@ -678,6 +738,52 @@ public final class Worker {
             zip.stream().filter(e -> !e.isDirectory()).forEach(e -> files.put(e.getName(), () -> zip.getInputStream(e).readAllBytes()));
         }
         return files;
+    }
+
+    /** Writes down the names of the classes with unit tests, which Gradle also finds without loading them. */
+    static boolean find(Request r) throws Exception {
+        Map<String, Boolean> known = new HashMap<>(Map.of("junit/framework/TestCase", true, "groovy/util/GroovyTestCase", true, "groovy/test/GroovyTestCase", true));
+        Set<String> found = new TreeSet<>();
+        try (URLClassLoader path = new URLClassLoader(urls(r.settings.get("path").stream().map(File::new).toList()), null)) {
+            for (String folder : r.settings.get("tests")) for (var file : files(Path.of(folder)).entrySet()) {
+                String name = file.getKey();
+                if (!name.endsWith(".class") || name.matches(".*\\$\\d+\\.class")) continue;
+                if (isTest(file.getValue().call(), false, known, path)) found.add(name.substring(0, name.length() - ".class".length()).replace('/', '.'));
+            }
+        }
+        write(r.dest, String.join("\n", found).getBytes(StandardCharsets.UTF_8));
+        return true;
+    }
+
+    /** Whether a class, or one that it extends, has tests. As a {@code base} of another, it can be one that JUnit can't run on its own. */
+    static boolean isTest(byte[] type, boolean base, Map<String, Boolean> known, URLClassLoader path) throws IOException {
+        ClassReader reader = new ClassReader(type);
+        boolean[] isTest = {false}, isAlone = {(reader.getAccess() & Opcodes.ACC_ABSTRACT) == 0};
+        reader.accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override public void visitInnerClass(String name, String outer, String inner, int access) {
+                if (name.equals(reader.getClassName()) && (access & Opcodes.ACC_STATIC) == 0) isAlone[0] = false;
+            }
+            @Override public AnnotationVisitor visitAnnotation(String name, boolean visible) {
+                isTest[0] |= name.equals("Lorg/junit/runner/RunWith;");
+                return null;
+            }
+            @Override public MethodVisitor visitMethod(int access, String name, String type, String signature, String[] exceptions) {
+                return new MethodVisitor(Opcodes.ASM9) {
+                    @Override public AnnotationVisitor visitAnnotation(String name, boolean visible) {
+                        isTest[0] |= name.equals("Lorg/junit/Test;");
+                        return null;
+                    }
+                };
+            }
+        }, ClassReader.SKIP_CODE);
+        String parent = reader.getSuperName();
+        if (!base && !isAlone[0]) return false;
+        if (isTest[0] || parent == null) return isTest[0];
+        // Not in Java's own classes, which can be too new to read here.
+        if (!known.containsKey(parent)) try (InputStream file = path.findResource(parent + ".class") == null ? null : path.getResourceAsStream(parent + ".class")) {
+            known.put(parent, file != null && isTest(file.readAllBytes(), true, known, path));
+        }
+        return known.get(parent);
     }
 
     static String hash(byte[]... parts) throws GeneralSecurityException {

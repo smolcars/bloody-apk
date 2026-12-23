@@ -396,7 +396,7 @@ test "resources go stale with their folders and with the base, unless Gradle mak
         std.sys.write_text(base_path(at, "inputs.txt"), "base")?
         std.sys.write_text(base_path(at, "resources"), "set\tlink=-I\n")?
         assert !has_resources(at)?
-        let list = "${hash_of("base")}\n${fingerprints(at, inputs_in(at, "folders")?)?}"
+        let list = "${hash_of("base")}\n${fingerprints(at, inputs_in(base_path(at, "folders"))?)?}"
         std.sys.write_text(res_path(at, "inputs.txt"), list)?
         assert has_resources(at)?
         std.sys.write_text("/p/res/values/new.xml", "two")?
@@ -435,4 +435,40 @@ test "what was written meanwhile counts as the same only when the paths are" {
         assert marks[1] == marks[2]
         for i in 2..5 { assert !marks[i].is_empty() && !(marks[i + 1..].any { m => m == marks[i] }) }
     }
+}
+
+test "the setup of the tests gets the app's own classes filled in" {
+    let setup = "arg\t-Xfriend-paths=$APP,/x\narg\t-Amail=a@app.org\ncompile\t$APP\ncompile\t/lib.jar\ncompile2\tno\n"
+    let app: Vec<str> = ["/kotlin", "/java"]
+    assert values(setup, "arg", app.clone()) == ["-Xfriend-paths=/kotlin,/java,/x", "-Amail=a@app.org"]
+    assert values(setup, "compile", app.clone()) == ["/kotlin", "/java", "/lib.jar"]
+    assert values(setup, "java", app).is_empty()
+}
+
+test "a folder counts as filled with its first file" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
+        std.sys.Fs.make_dir_all("/p/res/values-fr")?
+        let res = Input { kind: "filled", name: "res" }
+        let empty = fingerprint(at, res)?
+        std.sys.write_text("/p/res/values-fr/s.xml", "one")?
+        let filled = fingerprint(at, res)?
+        assert filled != empty
+        std.sys.write_text("/p/res/values-fr/t.xml", "two")?
+        assert fingerprint(at, res)? == filled
+    }
+}
+
+test "names of test classes work with and without the package" {
+    let found = "a.One\na.b.One\na.b.TwoOne"
+    assert chosen(found, [])?.len() == 3
+    assert chosen(found, ["One"])? == ["a.One", "a.b.One"]
+    assert chosen(found, ["a.b.One"])? == ["a.b.One"]
+    assert (try chosen(found, ["One", "Three"])).ok() is .None
+}
+
+test "results of tests count every process, and tell which class never ended" {
+    let one = "begin\ta.A\npassed\ta.A\tx\t3\nfailed\ta.A\ty\t1\nend\ta.A\nbegin\ta.A$$B\npart\ta.A$$B\nend\ta.A$$B\n"
+    let two = "begin\ta.B\nskipped\ta.B\tx\t0\nend\ta.B\nbegin\ta.C\npassed\ta.C\tz\t1\n"
+    assert Results.of([one, two]) == Results { classes: 3, passed: 2, failed: 1, skipped: 1, open: ["a.C"], parts: ["a.A$$B"] }
 }

@@ -32,7 +32,7 @@ bloody-apk builds Android apps much faster than Gradle while people keep their G
 ## Safety and privacy
 
 - Write only to the project's `.gradle/bloody` folder and to `~/.bloody`. Never change a project's own files.
-- Build scripts read secrets from the environment and from local files. Store hashes of those values, and never print them. The one exception is what the build scripts give a compiler as an argument: the compiler needs it as it is, so it is kept in the project's `.gradle/bloody`.
+- Build scripts read secrets from the environment and from local files. Store hashes of those values, and never print them. The one exception is what the build scripts give a compiler or the JVM of the unit tests as an argument: those need it as it is, so it is kept in the project's `.gradle/bloody`.
 - This repo is public. Keep secrets, personal paths and code from private apps out of commits, tests and issues.
 
 ## Verification

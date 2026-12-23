@@ -5,6 +5,8 @@ const USAGE: str = """
            bloody kotlin PROJECT VARIANT   compile its Kotlin, only what changed
            bloody build PROJECT VARIANT    make its APK
            bloody run PROJECT VARIANT      make its APK, install it on the connected device and open it
+           bloody test PROJECT VARIANT [CLASS...]
+                                           run its unit tests, or only those in classes with these names
     """
 
 /// Something the user has to fix, already worded for them.
@@ -37,8 +39,8 @@ fn paths(project: str, variant: str) -> Paths needs { std.sys.Env, std.sys.Proce
 }
 
 fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
-    let commands: Vec<str> = ["sync", "kotlin", "build", "run"]
-    if args.len() != 3 || !commands.contains(args[0]) {
+    let commands: Vec<str> = ["sync", "kotlin", "build", "run", "test"]
+    if args.len() < 3 || !commands.contains(args[0]) || (args.len() > 3 && args[0] != "test") {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
@@ -46,7 +48,11 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, s
     // Two at once would start from the same old state, and the slower one would then save what no longer holds.
     std.sys.Fs.with_lock(std.path.join(at.state, "lock"), .Exclusive) {
         if args[0] == "sync" {
+            // Asked for when something changed that can't be tracked, which may be in here too.
+            for list in [base_path(at, "inputs.txt"), tests_path(at, "inputs.txt")] { std.sys.Fs.remove(list) ?? () }
             sync(at)?
+        } else if args[0] == "test" {
+            if !check(at, [a.clone() for a in args[3..]])? { return 1 }
         } else if !build(at, args[0] != "kotlin")? {
             return 1
         } else if args[0] == "run" {
