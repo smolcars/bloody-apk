@@ -78,7 +78,8 @@ fn body_of(t: [u8], after: u64) -> Option<u64> fails { NotFound } {
     .None
 }
 
-/// Whether the code between `from` and `to` declares something a processor could look up, or annotates anything.
+/// Whether the code between `from` and `to` declares something a processor could look up, annotates anything, or has a
+/// contract, which can change the types that other functions infer.
 fn declares(text: str, t: [u8], from: u64, to: u64) -> bool fails { NotFound } {
     let i = from
     while i < to {
@@ -86,7 +87,7 @@ fn declares(text: str, t: [u8], from: u64, to: u64) -> bool fails { NotFound } {
         // `return@label` and `this@Outer` aren't annotations.
         if t[i] == '@' && !is_word(t[i - 1]) { return true }
         match text[i..end] {
-            "fun" | "object" | "interface" | "typealias" => return true
+            "fun" | "object" | "interface" | "typealias" | "contract" => return true
             // `Type::class` isn't a declaration.
             "class" => { if t[i - 1] != ':' { return true } }
             _ => {}

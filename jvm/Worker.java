@@ -230,6 +230,8 @@ public final class Worker {
             } finally {
                 out.write(printed.toString(StandardCharsets.UTF_8).replace("\0", ""));
             }
+            // KSP makes no folder when it generates nothing, and without one `bloody` would start over.
+            Files.createDirectories(r.dest);
             if (ok) Files.delete(running);
             return ok;
         } finally {

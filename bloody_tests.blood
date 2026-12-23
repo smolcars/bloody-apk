@@ -202,7 +202,7 @@ test "only what is inside function bodies can change without running KSP again" 
         assert shape(before) != shape(before.replace(edit.0, edit.1))
     }
     // Processors can find these, or the code isn't understood.
-    for body in ["class A", "@B val c = 1", "fun d() {}", "val e = object : F {}", "\"\"\"", "$$$$\"$$\""] {
+    for body in ["class A", "@B val c = 1", "fun d() {}", "val e = object : F {}", "contract { returns() implies g }", "\"\"\"", "$$$$\"$$\""] {
         let text = "fun a() { $body }"
         assert shape(text) == text
     }

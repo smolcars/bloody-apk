@@ -32,13 +32,15 @@ gradle.projectsEvaluated {
         ['settings.gradle.kts', 'settings.gradle', 'local.properties', 'gradle/wrapper/gradle-wrapper.properties',
          'gradle/gradle-daemon-jvm.properties'].collect { new File(root.projectDir, it) }
     // Gradle doesn't report the folders in dependencies like `implementation(fileTree("libs"))`.
-    def trees = []
+    def trees = [] as Set
     def folders = new org.gradle.api.internal.file.FileCollectionStructureVisitor() {
         void visitCollection(org.gradle.api.internal.file.FileCollectionInternal.Source source, Iterable<File> contents) {}
         void visitFileTree(File folder, org.gradle.api.tasks.util.PatternSet patterns, org.gradle.api.internal.file.FileTreeInternal tree) { trees << folder }
         void visitFileTreeBackedByFile(File file, org.gradle.api.internal.file.FileTreeInternal tree, org.gradle.api.internal.file.collections.FileSystemMirroringFileTree source) {}
     }
-    v.compileConfiguration.allDependencies.withType(FileCollectionDependency).each { it.files.visitStructure(folders) }
+    ([v.compileConfiguration] + app.configurations.findAll { it.name.startsWith('ksp') }).each {
+        it.allDependencies.withType(FileCollectionDependency).each { it.files.visitStructure(folders) }
+    }
     new File(props['bloody.out'] + '.inputs').text = (files.collect { "file\t$it" } + trees.collect { "tree\t$it" }).join('\n')
 
     def ktProvider = app.tasks.named("compile${cap}Kotlin")
@@ -107,7 +109,8 @@ gradle.projectsEvaluated {
                 unsupported << 'including or excluding single source files'
             }
             def originals = v.compileConfiguration.incoming.artifacts.artifactFiles.files
-            def reads = (kotlinDirs + kt.libraries.files*.path + originals*.path).collect { new File(it).canonicalFile.toPath() }
+            def processors = ksp ? ksp.processorClasspath.files*.path : []
+            def reads = (kotlinDirs + kt.libraries.files*.path + originals*.path + processors).collect { new File(it).canonicalFile.toPath() }
             (custom + seen.findAll { it instanceof JavaCompile }).each { task ->
                 def made = task.outputs.files.files*.canonicalFile*.toPath()
                 if (reads.any { r -> made.any { r.startsWith(it) || it.startsWith(r) } }) unsupported << "code made by $task.path"
@@ -126,9 +129,10 @@ gradle.projectsEvaluated {
                 ksp.libraries.files*.path.collect(ours).each { kspLines << "set\tLibraries=$it" }
                 ksp.processorOptions.get().each { k, o -> kspLines << "set\tProcessorOptions=$k=$o" }
                 kspProvider.get().kspClasspath.files.each { kspLines << "jar\t$it" }
-                ksp.processorClasspath.files.each { kspLines << "processor\t$it" }
+                processors.each { kspLines << "processor\t$it" }
                 ksp.excludedProcessors.get().each { kspLines << "exclude\t$it" }
             }
+            if ((args + kspLines).any { it.contains('\n') }) unsupported << 'a compiler or KSP option with a line break'
 
             def model = [
                 variant: v.name,
