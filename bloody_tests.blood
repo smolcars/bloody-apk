@@ -71,7 +71,7 @@ test "an edit made and undone while compiling still counts as a change" {
 }
 
 test "a file or folder behind a link counts as changed when its target does" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let tmp = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move tmp)
         let s = tmp.join("s")?
@@ -83,7 +83,8 @@ test "a file or folder behind a link counts as changed when its target does" {
         std.sys.Fs.symlink("$shared/A.kt", "$s/A.kt")?
         std.sys.Fs.symlink("$shared/more", "$s/more")?
         std.sys.Fs.symlink("$shared/nothing", "$s/README.md")?
-        let first = scan([s.clone()], [])?
+        // The second folder is in the first one too.
+        let first = scan([s.clone(), "$s/more"], [])?
         let key = classpath_key(["$s/A.kt"])?
         assert first.len() == 2
         std.sys.write_text("$shared/A.kt", "longer")?
@@ -97,7 +98,10 @@ test "a file or folder behind a link counts as changed when its target does" {
         for f in ["A", "C"] { std.sys.Fs.set_times("$shared/$f.kt", time, time)? }
         let second = scan([s.clone()], [])?
         std.sys.Fs.remove("$s/A.kt")?
+        let before = std.sys.Clock.wall()
+        assert !touched_since("$s/A.kt", before)
         std.sys.Fs.symlink("$shared/C.kt", "$s/A.kt")?
+        assert touched_since("$s/A.kt", before)
         assert Changes.between(second, scan([s.clone()], second)?).modified == ["$s/A.kt"]
     }
 }

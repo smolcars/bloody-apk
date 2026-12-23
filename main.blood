@@ -42,8 +42,10 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, s
     let at = paths(args[1], args[2])?
     // Two at once would start from the same old state, and the slower one would then save what no longer holds.
     std.sys.Fs.with_lock(std.path.join(at.state, "lock"), .Exclusive) {
-        if args[0] == "sync" || !is_synced(at)? { sync(at)? }
-        if args[0] == "sync" || build(at)? { 0 } else { 1 }
+        if args[0] == "sync" {
+            sync(at)?
+            0
+        } else if build(at)? { 0 } else { 1 }
     }?
 }
 

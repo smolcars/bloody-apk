@@ -99,7 +99,7 @@ fn scan(dirs: [str], old: [Source]) -> Vec<Source> needs { std.sys.Fs } fails { 
             let path = std.path.join(dir, e.name)
             if is_dir(path, e.kind) {
                 todo.push(move path)
-            } else if e.name.ends_with(".kt") || e.name.ends_with(".java") {
+            } else if e.name.ends_with(".kt") || e.name.ends_with(".kts") || e.name.ends_with(".java") {
                 if path.contains("\n") || path.contains("\t") { fail Failed { message: "can't handle a tab or newline in a file name: $path" } }
                 // Stat before reading: an edit in between then shows up as a new stamp next time.
                 let stamp = file_stamp(path)?
@@ -112,6 +112,8 @@ fn scan(dirs: [str], old: [Source]) -> Vec<Source> needs { std.sys.Fs } fails { 
         }
     }
     out.sort_by { a, b => a.path.cmp(b.path) }
+    // One folder can be inside another.
+    out.dedup_by { a, b => a.path == b.path }
     move out
 }
 
@@ -200,11 +202,12 @@ fn kotlin(at: Paths) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock
     if ok { .Changed } else { .Failed }
 }
 
-/// Compiles until nothing is left to do, because files can change while this runs. False when the code has errors.
-fn build(at: Paths) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
+/// Compiles until nothing is left to do, because files and the setup can change while this runs. False when the code has errors.
+fn build(at: Paths) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
     let worked = false
     while true {
+        if !is_synced(at)? { sync(at)? }
         match kotlin(at)? {
             .Failed => return false
             .Changed => { worked = true }

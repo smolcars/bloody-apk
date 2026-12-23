@@ -19,15 +19,8 @@ pub struct Model {
     pub kotlin_dirs: Vec<str>
     pub kotlin_sources: Vec<str>
     pub classpath: Vec<str>
-    pub local_libraries: Vec<LocalLibrary>
-}
-
-/// A library that isn't from Gradle's download cache, as it was when Gradle read it.
-@derive(std.Json)
-pub struct LocalLibrary {
-    pub path: str
-    pub ms: i64
-    pub len: u64
+    /// The ones that aren't from Gradle's download cache.
+    pub local_libraries: Vec<str>
 }
 
 /// A task from a plugin that bloody doesn't know how to replace.
@@ -57,8 +50,8 @@ fn sync(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
     let start = std.sys.Clock.now()
     std.sys.Fs.remove(inputs_path(at)) ?? ()
     let inputs = read_inputs(at)?
-    let before = fingerprints(at, inputs)?
-    let stamps = file_stamps(at, inputs)
+    let began = std.sys.Clock.wall()
+    let setup = fingerprints(at, inputs)?
 
     gradle(at, ["bloodyExport", "--no-configuration-cache"])?
     let model = read_model(at)?
@@ -70,16 +63,16 @@ fn sync(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
         fail Failed { message: "found ${scanned.len()} source files but Gradle compiles ${model.kotlin_sources.len()}, so this project picks its sources in a way that isn't supported yet" }
     }
 
-    // The same answers before and after the export mean that it read the same setup. The stamps notice a file that was
-    // changed and changed back.
-    let same = read_inputs(at)? == inputs && fingerprints(at, inputs)? == before && file_stamps(at, inputs) == stamps
-    for l in model.local_libraries {
-        let st = target_stat(l.path)?
-        if st.modified.ns / 1_000_000 != l.ms || st.len != l.len { same = false }
-        inputs.push(Input { kind: "stamp", name: l.path.clone() })
+    let libraries = [Input { kind: "stamp", name: l.clone() } for l in model.local_libraries]
+    let stamps = fingerprints(at, libraries)?
+    // The same answers before and after the export mean that it read the same setup, unless a file changed and changed back.
+    let same = read_inputs(at)? == inputs && fingerprints(at, inputs)? == setup
+    inputs.append_move(libraries)
+    let touched = inputs.any { i => (i.kind == "file" || i.kind == "stamp") && touched_since(input_file(at, i), began) }
+    if touched || !same {
+        fail Failed { message: "the project's setup changed while Gradle was reading it; run it again" }
     }
-    if !same { fail Failed { message: "the project's setup changed while Gradle was reading it; run it again" } }
-    std.sys.Fs.write_atomic(inputs_path(at), std.bytes.of_str("${at.project}\n${fingerprints(at, inputs)?}"))?
+    std.sys.Fs.write_atomic(inputs_path(at), std.bytes.of_str("${at.project}\n$setup$stamps"))?
 
     std.sys.Stdio.eprintln("sync: ${model.application_id} ${model.version_name}, ${model.libraries.len()} libraries, ${scanned.len()} source files, ${inputs.len()} inputs tracked (${since(start)} ms)")
     for u in model.unfinished { std.sys.Stdio.eprintln("sync: a custom task generates some of the $u, so that list is incomplete") }
@@ -109,8 +102,12 @@ fn fingerprints(at: Paths, inputs: [Input]) -> str needs { std.sys.Fs, std.sys.E
     move out
 }
 
-fn file_stamps(at: Paths, inputs: [Input]) -> str needs { std.sys.Fs } {
-    std.text.join([file_stamp(input_file(at, i)) ?? "missing" for i in inputs if i.kind == "file"], "\n")
+/// Whether the file, or the link that leads to it, was written or replaced.
+fn touched_since(path: str, time: std.time.Timestamp) -> bool needs { std.sys.Fs } {
+    for found in [(try std.sys.Fs.stat(path)).ok(), (try target_stat(path)).ok()] {
+        if found is .Some(st) && st.changed.ns >= time.ns { return true }
+    }
+    false
 }
 
 /// Whether every input still looks the way it did at the last sync.
@@ -147,7 +144,7 @@ fn capitalize(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-/// One thing the setup depends on: a `file`'s contents or only its `stamp`, what kind of `entry` is
+/// One thing the setup depends on: a `file`'s contents, the `stamp` of a library or folder of classes, what kind of `entry` is
 /// there, the names in a `dir` or in a whole `tree`, an `env` variable, or all `envs` that start with `name`.
 @derive(Eq, Show)
 pub struct Input {
@@ -178,7 +175,7 @@ fn fingerprint(at: Paths, i: Input) -> str needs { std.sys.Fs, std.sys.Env } fai
     let path = input_file(at, i)
     let .Some(st) = (try target_stat(path)).ok() else { return "missing" }
     if i.kind == "entry" { return if st.kind is .Dir { "folder" } else { "file" } }
-    if i.kind == "stamp" { return file_stamp(path)? }
+    if i.kind == "stamp" { return classpath_key([path])? }
     if (i.kind == "file") == (st.kind is .Dir) { return "replaced" }
     if i.kind == "file" { return hex(std.hash.blake3(std.sys.Fs.read(path)?)) }
     let names: Vec<str> = []
