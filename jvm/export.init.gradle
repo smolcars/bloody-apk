@@ -46,11 +46,19 @@ gradle.projectsEvaluated {
     def ktProvider = app.tasks.named("compile${cap}Kotlin")
     def kspProvider = app.tasks.names.contains("ksp${cap}Kotlin".toString()) ? app.tasks.named("ksp${cap}Kotlin") : null
 
+    def seen = [] as LinkedHashSet
+    def visit
+    visit = { task -> if (seen.add(task)) task.taskDependencies.getDependencies(task).each { visit(it) } }
+
     app.tasks.register('bloodyExport') { t ->
         // BuildConfig and R.jar come from Gradle until bloody builds them itself.
         // shortcut: runs KSP too, only because Gradle won't tell the compile's arguments and sources before that. Read them
         // from the Kotlin plugin's parts if syncs get slow.
-        t.dependsOn { ktProvider.get().taskDependencies.getDependencies(ktProvider.get()) }
+        t.dependsOn {
+            // Has to happen before any task runs: Gradle hangs when a running task looks into the tasks of another module.
+            visit(app.tasks.named("assemble$cap").get())
+            ktProvider.get().taskDependencies.getDependencies(ktProvider.get())
+        }
         t.doLast {
             def kt = ktProvider.get()
             def ksp = kspProvider?.get()?.kspConfig
@@ -68,10 +76,6 @@ gradle.projectsEvaluated {
             argsObj.classpath = null
             def args = cl.loadClass('org.jetbrains.kotlin.compilerRunner.ArgumentUtils').convertArgumentsToStringList(argsObj)
 
-            def seen = [] as LinkedHashSet
-            def visit
-            visit = { task -> if (seen.add(task)) task.taskDependencies.getDependencies(task).each { visit(it) } }
-            visit(app.tasks.named("assemble$cap").get())
             def custom = seen.findAll { task ->
                 def type = task.class.name - '_Decorated'
                 !task.actions.isEmpty() && !known.any { type.startsWith(it) }
@@ -93,7 +97,8 @@ gradle.projectsEvaluated {
             }
             def out = v.outputs.first()
             // KSP reads the same folders as Kotlin, except for its own output.
-            def kotlinDirs = ksp ? ksp.javaSourceRoots.files*.path.unique() : (dirs('kotlin') + dirs('java')).unique()
+            def own = (dirs('kotlin') + dirs('java')).unique()
+            def kotlinDirs = ksp ? ksp.javaSourceRoots.files*.path.unique() : own
 
             // Anything here could change what is compiled in a way `bloody` wouldn't notice.
             def unsupported = gradle.includedBuilds.collect { "included build '$it.name'" }
@@ -111,7 +116,7 @@ gradle.projectsEvaluated {
             def originals = v.compileConfiguration.incoming.artifacts.artifactFiles.files
             def processors = ksp ? ksp.processorClasspath.files*.path : []
             def reads = (kotlinDirs + kt.libraries.files*.path + originals*.path + processors).collect { new File(it).canonicalFile.toPath() }
-            (custom + seen.findAll { it instanceof JavaCompile }).each { task ->
+            (custom + seen.findAll { it instanceof JavaCompile || it.project != app }).each { task ->
                 def made = task.outputs.files.files*.canonicalFile*.toPath()
                 if (reads.any { r -> made.any { r.startsWith(it) || it.startsWith(r) } }) unsupported << "code made by $task.path"
             }
