@@ -177,7 +177,7 @@ test "scan skips the files Gradle's default excludes do" {
 
 test "sync reads its own report, not a newer one from another build" {
     provide { std.sys.MemFs } {
-        let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
+        let at = Paths { project: "/p", app: "", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
         for name in ["mine", "other"] { std.sys.Fs.make_dir_all("/p/s/build/project-1/reports/configuration-cache/key/$name")? }
         std.sys.write_text("/p/s/build/project-1/reports/configuration-cache/key/mine/r.html", "has BLOODY_1")?
         std.sys.write_text("/p/s/build/project-1/reports/configuration-cache/key/other/r.html", "has BLOODY_2")?
@@ -201,7 +201,7 @@ test "report inputs keep files, entries and variables, once each" {
 
 test "a base APK goes stale with the setup and with every file that went into it" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
-        let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
+        let at = Paths { project: "/p", app: "", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
         for dir in ["/p/s/base", "/p/res/values"] { std.sys.Fs.make_dir_all(dir)? }
         std.sys.write_text(inputs_path(at), "one setup")?
         std.sys.write_text("/p/res/values/strings.xml", "one")?
@@ -249,7 +249,7 @@ test "a file that went away while Gradle ran is noticed, one that was never ther
         assert touched_since("$dir/main/assets", before)
         assert !touched_since("$dir/debug/assets", before)
 
-        let at = Paths { project: dir.clone(), variant: "debug", state: "$dir/s", home: "$dir/h", jvm: "$dir/j" }
+        let at = Paths { project: dir.clone(), app: "", variant: "debug", state: "$dir/s", home: "$dir/h", jvm: "$dir/j" }
         for i in [Input { kind: "entry", name: "debug/flag" }, Input { kind: "dir", name: "main" }, Input { kind: "tree", name: "main" }] {
             std.sys.Clock.sleep(std.time.millis(20))
             let started = moment(tmp.join("clock")?)?
@@ -291,7 +291,7 @@ test "a file that went away while Gradle ran is noticed, one that was never ther
 
 test "a sync goes stale when a file, variable or missing file changes" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
-        let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
+        let at = Paths { project: "/p", app: "", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
         std.sys.Fs.make_dir_all("/p/s")?
         std.sys.write_text("/p/build.gradle.kts", "one")?
         for jvm in ["/j", "/other"] {
@@ -304,9 +304,10 @@ test "a sync goes stale when a file, variable or missing file changes" {
         assert !is_synced(at)?
         std.sys.write_text(inputs_path(at), text)?
         assert is_synced(at)?
-        let copy = Paths { project: "/copy", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
+        let copy = Paths { project: "/copy", app: "", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
         assert !is_synced(copy)?
-        assert !is_synced(Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/other" })?
+        assert !is_synced(Paths { app: ":Wear", ..at.clone() })?
+        assert !is_synced(Paths { project: "/p", app: "", variant: "debug", state: "/p/s", home: "/h", jvm: "/other" })?
         std.sys.write_text("/j/export.init.gradle", "newer script")?
         assert !is_synced(at)?
         std.sys.write_text("/j/export.init.gradle", "script")?
@@ -345,6 +346,13 @@ test "a sync goes stale when a file, variable or missing file changes" {
         let before = (fingerprint(at, tree)?, fingerprint(at, top)?)
         std.sys.write_text("/p/libs/sub/new.jar", "")?
         assert fingerprint(at, tree)? != before.0 && fingerprint(at, top)? == before.1
+        // What bloody writes itself, for a task that reads the whole project.
+        std.sys.Fs.make_dir_all("/p/.gradle/bloody/debug")?
+        for whole in [Input { kind: "tree", name: "/p" }, Input { kind: "stamp", name: "/p" }] {
+            let old = fingerprint(at, whole)?
+            std.sys.write_text("/p/.gradle/bloody/debug/${whole.kind}", "")?
+            assert fingerprint(at, whole)? == old
+        }
 
         for dir in ["/p/lib/src", "/p/lib/build"] { std.sys.Fs.make_dir_all(dir)? }
         std.sys.write_text("/p/lib/build.gradle", "")?
@@ -379,6 +387,14 @@ test "a sync goes stale when a file, variable or missing file changes" {
     }
 }
 
+test "an app in a project with several has its own folder" {
+    assert named("debug")? == ("", "debug", "debug")
+    assert named(":wear:freeDebug")? == (":wear", "freeDebug", "wear.freeDebug")
+    assert named(":debug")? == (":", "debug", ".debug")
+    assert named(":a.b:debug")?.2 != named(":a:b:debug")?.2
+    for bad in ["", ".", "a/b", ":", "wear:debug", ":wear:", "::debug", ":..:debug", ":a:../b", ":a:b.c", ":a::b:debug", "équipe:debug"] { assert (try named(bad)).is_err() }
+}
+
 test "variant names become task names" {
     assert capitalize("regtestDebug") == "RegtestDebug"
     assert capitalize("Debug") == "Debug"
@@ -408,7 +424,7 @@ test "only what is inside function bodies can change without running KSP again" 
 
 test "resources go stale with their folders and with the base, unless Gradle makes them" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
-        let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
+        let at = Paths { project: "/p", app: "", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
         for dir in ["/p/s/base", "/p/s/res", "/p/res/values"] { std.sys.Fs.make_dir_all(dir)? }
         std.sys.write_text("/p/res/values/s.xml", "one")?
         std.sys.write_text(base_path(at, "folders"), "stamp\t/p/res")?
@@ -466,7 +482,7 @@ test "the setup of the tests gets the app's own classes filled in" {
 
 test "of another module only counts what other code can see" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
-        let at = module_paths(Paths { project: "/p", variant: "debug", state: "/p/.gradle/bloody/s", home: "/h", jvm: "/j" }, "project-1a")
+        let at = module_paths(Paths { project: "/p", app: "", variant: "debug", state: "/p/.gradle/bloody/s", home: "/h", jvm: "/j" }, "project-1a")
         let out = std.path.join(at.state, "out")
         std.sys.Fs.make_dir_all(out)?
         std.sys.write_text("$out/A.class", "one")?
@@ -482,7 +498,7 @@ test "of another module only counts what other code can see" {
 
 test "a folder counts as filled with its first file" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
-        let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
+        let at = Paths { project: "/p", app: "", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
         std.sys.Fs.make_dir_all("/p/res/values-fr")?
         let res = Input { kind: "filled", name: "res" }
         let empty = fingerprint(at, res)?

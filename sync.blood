@@ -43,6 +43,8 @@ pub struct CustomTask {
     pub path: str
     @std.Json(rename: "type")
     pub kind: str
+    /// Gradle runs it in every build.
+    pub always: bool
 }
 
 fn model_path(at: Paths) -> str { std.path.join(at.state, "model.json") }
@@ -60,7 +62,7 @@ fn read_model(at: Paths) -> Model needs { std.sys.Fs } fails { std.sys.IoError, 
 }
 
 /// Asks Gradle for the project's setup, and for every file and variable its build scripts read.
-fn sync(at: Paths, again: bool = false) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Failed } {
+fn sync(at: Paths, known: Vec<Input> = []) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
     std.sys.Fs.remove(inputs_path(at)) ?? ()
     let last = std.sys.Fs.read_text(release_path(at)) ?? ""
@@ -68,6 +70,8 @@ fn sync(at: Paths, again: bool = false) needs { std.sys.Process, std.sys.Fs, std
     // From before Gradle runs, because the worker of a killed build may still change this.
     let head = sync_head(at)?
     let inputs = read_inputs(at)?
+    // Those of the first try. A Gradle that has just started also reads what one that is already running still knows.
+    for i in known { if !inputs.contains(i) { inputs.push(i.clone()) } }
     let began = next_moment(at.state)?
     let setup = fingerprints(at, inputs)?
 
@@ -89,21 +93,24 @@ fn sync(at: Paths, again: bool = false) needs { std.sys.Process, std.sys.Fs, std
     for i in more { if i.kind == "process" { warn("what this prints:", i.name) } }
     let stamps = fingerprints(at, more)?
     // The same answers before and after the export mean that it read the same setup, unless a file changed and changed back.
-    // The second list can be shorter, because Gradle reads some things only when it has just started.
-    let known = read_inputs(at)?.all { i => inputs.contains(i) }
-    let same = known && fingerprints(at, inputs)? == setup
+    let after = read_inputs(at)?
+    let same = after.all { i => inputs.contains(i) } && fingerprints(at, inputs)? == setup
+    after.append_move([i.clone() for i in inputs])
     inputs.append_move(more)
     let gone = model.local_libraries.any { l => !is_there(l) }
     if setup_touched(at, inputs, began) || gone || !same {
         // Such as a code generator that writes to a folder it also reads. It has nothing left to write the second time.
-        if !again { return sync(at, true)? }
+        if known.is_empty() { return sync(at, after)? }
         fail Failed { message: "the project's setup changed while Gradle was reading it; run it again" }
     }
     std.sys.Fs.write_atomic(inputs_path(at), std.bytes.of_str("$head\n$setup$stamps"))?
 
     std.sys.Stdio.eprintln("sync: ${model.application_id} ${model.version_name}, ${model.libraries.len()} libraries, ${scanned.len()} source files, ${inputs.len()} inputs tracked (${since(start)} ms)")
     for u in model.unfinished { std.sys.Stdio.eprintln("sync: a custom task generates some of the $u, so that list is incomplete") }
-    for t in model.custom_tasks { std.sys.Stdio.eprintln("sync: still needs Gradle for ${t.path} (${t.kind})") }
+    for t in model.custom_tasks {
+        std.sys.Stdio.eprintln("sync: still needs Gradle for ${t.path} (${t.kind})")
+        if t.always { warn("what this makes:", t.path) }
+    }
 }
 
 /// Everything Gradle reads to configure the project, sorted.
@@ -116,7 +123,7 @@ fn read_inputs(at: Paths) -> Vec<Input> needs { std.sys.Process, std.sys.Fs, std
         let tab = line.find("\t") catch { NotFound => continue }
         inputs.push(Input { kind: line[..tab].clone(), name: line[tab + 1..].clone() })
     }
-    for name in ["GRADLE_OPTS", "GRADLE_USER_HOME", "JAVA_HOME", "JAVA_OPTS"] { inputs.push(Input { kind: "env", name: name.clone() }) }
+    for name in ["ANDROID_AAPT_IGNORE", "GRADLE_OPTS", "GRADLE_USER_HOME", "JAVA_HOME", "JAVA_OPTS"] { inputs.push(Input { kind: "env", name: name.clone() }) }
     inputs.push(Input { kind: "envs", name: "ORG_GRADLE_PROJECT_" })
     inputs.append_move(report_inputs(take_report(at, mark)?, mark)?)
     inputs.sort_by { a, b => "${a.kind}\t${a.name}".cmp("${b.kind}\t${b.name}") }
@@ -200,11 +207,12 @@ fn touched_since(path: str, time: std.time.Timestamp, deep: bool = true, logic: 
     false
 }
 
-/// Whose sync it is. A copied project brings its files along, with paths into the original, and so may another copy of bloody.
+/// Whose sync it is. On some disks `:Wear:debug` finds the files of `:wear:debug`. A copied project brings its files along, with paths into
+/// the original, and so may another copy of bloody.
 /// Another version of it may need other answers from Gradle, and so does leaving the modules to Gradle.
 fn sync_head(at: Paths) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let script = std.path.join(at.jvm, "export.init.gradle")
-    "${at.project} $script ${hex(std.hash.blake3(std.sys.Fs.read(script)?))} ${hash_of(std.sys.Fs.read_text(clash_path(at)) ?? "")}"
+    "${at.project} ${at.app} ${at.variant} $script ${hex(std.hash.blake3(std.sys.Fs.read(script)?))} ${hash_of(std.sys.Fs.read_text(clash_path(at)) ?? "")}"
 }
 
 /// Whether every input still looks the way it did at the last sync.
@@ -224,13 +232,17 @@ fn saved_inputs(text: str) -> Vec<Input> {
     [Input { kind: p[0].clone(), name: p[1].clone() } for p in parts if p.len() == 3]
 }
 
+/// What someone would ask Gradle for. Build scripts can look at that.
+fn main_task(at: Paths) -> str { "${if at.app.is_empty() || at.app == ":" { at.app } else { "${at.app}:" }}assemble${capitalize(at.variant)}" }
+
 /// Runs Gradle with a build folder and a history of its own. With a shared history, this and the project's own builds would
-/// delete each other's files. Always asks for the APK by its usual name, because some build scripts look at that to decide how to build or
-/// sign. The init script then runs the `bloody.task` instead.
+/// delete each other's files. `disableWrite` keeps what Kotlin's plugin logs out of the project's own `.gradle`. Always asks for the APK by
+/// its usual name, because some build scripts look at that to decide how to build or sign. The init script then runs the `bloody.task`
+/// instead.
 fn gradle(at: Paths, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, Failed } {
     let cmd = std.sys.command(std.path.join(at.project, "gradlew"))
     cmd.cwd = at.project.clone()
-    cmd.args = ["assemble${capitalize(at.variant)}", "-I", std.path.join(at.jvm, "export.init.gradle"), "-Pbloody.variant=${at.variant}", "-Pbloody.out=${model_path(at)}", "-Pbloody.ksp=${ksp_out(at)}", "-Pbloody.res=${std.path.join(at.state, "res")}", "-Pbloody.build=${std.path.join(at.state, "build")}", "-Pkotlin.project.persistent.dir=${std.path.join(at.state, "build/.kotlin")}", "--project-cache-dir", std.path.join(at.state, "gradle"), "--no-configure-on-demand", "-Dorg.gradle.isolated-projects=false", "-Dorg.gradle.unsafe.isolated-projects=false", "--console=plain", "--quiet"]
+    cmd.args = [main_task(at), "-I", std.path.join(at.jvm, "export.init.gradle"), "-Pbloody.variant=${at.variant}", "-Pbloody.app=${at.app}", "-Pbloody.out=${model_path(at)}", "-Pbloody.ksp=${ksp_out(at)}", "-Pbloody.res=${std.path.join(at.state, "res")}", "-Pbloody.build=${std.path.join(at.state, "build")}", "-Pkotlin.project.persistent.dir=${std.path.join(at.state, "build/.kotlin")}", "-Pkotlin.project.persistent.dir.gradle.disableWrite=true", "--project-cache-dir", std.path.join(at.state, "gradle"), "--no-configure-on-demand", "-Dorg.gradle.isolated-projects=false", "-Dorg.gradle.unsafe.isolated-projects=false", "--console=plain", "--quiet"]
     cmd.args.append_move(args.clone())
     let _ = std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { output } => fail Failed { message: "Gradle failed\n${output.stdout}${output.stderr}" }
@@ -303,12 +315,11 @@ fn fingerprint(at: Paths, i: Input) -> str needs { std.sys.Fs, std.sys.Env } fai
     if (i.kind == "file") == (st.kind is .Dir) { return "replaced" }
     if i.kind == "file" { return hex(std.hash.blake3(std.sys.Fs.read(path)?)) }
     let names: Vec<str> = []
-    let todo: Vec<str> = [path]
+    let todo: Vec<str> = [path.clone()]
     while (try todo.pop()).ok() is .Some(dir) {
-        for e in std.sys.Fs.list(dir)? {
-            let each = std.path.join(dir, e.name)
-            if i.kind == "tree" && is_dir(each, e.kind) { todo.push(each.clone()) }
-            names.push(each)
+        for each in inside(dir, path, false)? {
+            if i.kind == "tree" && (try target_stat(each)).ok() is .Some(found) && found.kind is .Dir { todo.push(each.clone()) }
+            names.push(each.clone())
         }
     }
     names.sort()

@@ -7,6 +7,8 @@ const USAGE: str = """
            bloody run PROJECT VARIANT      make its APK, install it on the connected device and open it
            bloody test PROJECT VARIANT [CLASS...]
                                            run its unit tests, or only those in classes with these names
+
+    VARIANT is a build variant such as `debug`. If the project has more than one app, name the app too: `:wear:debug`.
     """
 
 /// Something the user has to fix, already worded for them.
@@ -17,6 +19,8 @@ pub struct Failed {
 /// Where one variant's files live: under the project's own ignored `.gradle` folder.
 pub struct Paths {
     pub project: str
+    /// Gradle's path of the app, or empty if the project only has one.
+    pub app: str
     pub variant: str
     pub state: str
     /// Shared by all projects: worker sockets and logs.
@@ -25,11 +29,24 @@ pub struct Paths {
     pub jvm: str
 }
 
-fn paths(project: str, variant: str) -> Paths needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Failed } {
+/// The app, the variant and the name of a folder for the two, from what the user asked for: `debug` or `:wear:debug`.
+fn named(asked: str) -> (str, str, str) fails { Failed } {
+    // The path of an app in the main folder is only the `:`.
+    let app = if !asked.starts_with(":") { "" } else if (asked.rfind(":") ?? 0) == 0 { ":" } else { asked[..asked.rfind(":") ?? 0].clone() }
+    let variant = if app.is_empty() || app == ":" { asked[app.len()..].clone() } else { asked[app.len() + 1..].clone() }
+    // Other programs take `:` for the end of a path. Names in Gradle are never empty and neither start nor end with a dot, and a variant has none.
+    let folder = if app.is_empty() { variant.clone() } else { "${app[1..].clone().replace(".", "..").replace(":", ".")}.$variant" }
+    // What is in that folder can be deleted.
+    if variant.is_empty() || variant.contains(":") || variant.contains(".") || folder.contains("/") || app.starts_with(":.") || app.contains("::") {
+        fail Failed { message: "`$asked` can't be a variant; it has a name like `debug` or `freeRelease`, or `:wear:debug` with the path of the app" }
+    }
+    (app, variant, folder)
+}
+
+fn paths(project: str, asked: str) -> Paths needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Failed } {
     let root = std.path.resolve(project)?
-    // It becomes the name of a folder, and what is in there can be deleted.
-    if variant.is_empty() || variant.starts_with(".") || variant.contains("/") { fail Failed { message: "`$variant` can't be a variant; it has a name like `debug` or `freeRelease`" } }
-    let state = std.path.join(root, ".gradle/bloody/$variant")
+    let (app, variant, folder) = named(asked)?
+    let state = std.path.join(root, ".gradle/bloody/$folder")
     let user = std.sys.Env.var("HOME") ?? ""
     if user.is_empty() { fail Failed { message: "HOME is not set" } }
     let home = std.path.join(user, ".bloody")
@@ -37,7 +54,7 @@ fn paths(project: str, variant: str) -> Paths needs { std.sys.Env, std.sys.Proce
     std.sys.Fs.make_dir_all(home)?
     let exe = std.path.resolve(std.sys.Process.self_path()?)?
     let jvm = std.path.join(std.path.parent(exe) ?? ".", "jvm")
-    Paths { project: root, variant: variant.clone(), state, home, jvm }
+    Paths { project: root, app, variant, state, home, jvm }
 }
 
 fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {

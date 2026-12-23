@@ -5,7 +5,7 @@
 **Build Android apps fast, without changing your project.**
 
 > [!WARNING]
-> **This is an early experiment.** It is made for debug APKs, and has only been tried on five apps. Keep using Gradle for
+> **This is an early experiment.** It is made for debug APKs, and has only been tried on nine apps. Keep using Gradle for
 > everything you publish.
 
 ## What it is
@@ -31,15 +31,18 @@ stops and tells you why, so you never get a wrong build.
 | Run unit tests | ✅ Works with JUnit 4 and Robolectric, but not yet in apps with Hilt or other plugins that change compiled classes |
 | Manifest | Gradle still does this |
 | Apps with more than one module | ✅ Works, but Gradle still compiles the other modules if one of them has no Kotlin or does something unusual, and it still builds their resources |
+| Code that the project's own Gradle tasks generate | ✅ Works, Gradle still runs those tasks |
 | Java annotation processors with kapt | Not started |
-| C and C++ code | Not started |
+| C and C++ code, apps without Kotlin, and APKs that are only for one type of processor | Not started |
 | Release builds, and debug builds with R8 | Gradle still makes and signs these, so they also work for apps that bloody can't build itself. bloody never sees your keys, and leaves out lint's check for releases |
 
 These apps give the same APK as with Gradle, after a full build and after a series of edits:
 [noah](https://github.com/smolcars/noah), [Wikipedia](https://github.com/wikimedia/apps-android-wikipedia),
-[Fossify Gallery](https://github.com/FossifyOrg/Gallery), [Droid-ify](https://github.com/Droid-ify/client) and
-[Now in Android](https://github.com/android/nowinandroid). That was on a Mac, with Gradle 9.6 to 9.9, Android Gradle Plugin
-9.2 to 9.5 and Kotlin 2.2 to 2.4. Linux is untested, and Windows isn't supported.
+[Fossify Gallery](https://github.com/FossifyOrg/Gallery), [Droid-ify](https://github.com/Droid-ify/client),
+[Now in Android](https://github.com/android/nowinandroid), [Tasks](https://github.com/tasks/tasks),
+[LibreTube](https://github.com/libre-tube/LibreTube), [Mihon](https://github.com/mihonapp/mihon) and
+[Element X](https://github.com/element-hq/element-x-android). That was on a Mac, with Gradle 9.4 to 9.9, Android Gradle Plugin
+9.2 to 9.5 and Kotlin 2.2 to 2.5. On Linux only Droid-ify was compared, and Windows isn't supported.
 
 ## Speed
 
@@ -59,12 +62,13 @@ Running KSP and compiling all of the Kotlin takes about as long as with Gradle (
 compiler.
 
 The APK has the same files and the same code as Gradle's. Only the packing differs: bloody spreads the code over the dex
-files in another way and doesn't compress it, which makes the APK a bit larger. If your version name contains the time of
-the build, it is the time at which Gradle was last asked.
+files in another way and doesn't compress it, which makes the APK a bit larger. If your version name or
+something else in the app contains the time of the build, it is the time at which Gradle was last asked.
 
 ## Try it
 
-You need [Blood](https://github.com/anomalyco/blood), Java 17 or later, and an app that already builds with `./gradlew`.
+You need [Blood](https://github.com/anomalyco/blood), Java 17 or later, and an app that already builds with
+`./gradlew` and has version 9.2 or newer of the Android Gradle Plugin.
 
 ```sh
 git clone https://github.com/smolcars/bloody-apk
@@ -74,7 +78,7 @@ blood build -o bloody
 ```
 
 That makes the APK, installs it on the connected phone or emulator and opens the app. Use `build` instead of `run` to only
-make the APK. `debug` is the build variant.
+make the APK. `debug` is the build variant. In a project with more than one app, name the app too: `:wear:debug`.
 
 `./bloody test ~/my-app debug` runs the app's unit tests. Add the names of classes to only run those.
 
