@@ -68,7 +68,9 @@ fn sync(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
     let libraries = [Input { kind: "stamp", name: l.clone() } for l in model.local_libraries]
     let stamps = fingerprints(at, libraries)?
     // The same answers before and after the export mean that it read the same setup, unless a file changed and changed back.
-    let same = read_inputs(at)? == inputs && fingerprints(at, inputs)? == setup
+    // The second list can be shorter, because Gradle reads some things only when it has just started.
+    let known = read_inputs(at)?.all { i => inputs.contains(i) }
+    let same = known && fingerprints(at, inputs)? == setup
     inputs.append_move(libraries)
     let touched = inputs.any { i => (i.kind == "file" || i.kind == "stamp") && touched_since(input_file(at, i), began) }
     let gone = model.local_libraries.any { l => !is_there(l) }
