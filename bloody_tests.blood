@@ -244,8 +244,7 @@ test "a file that went away while Gradle ran is noticed, one that was never ther
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = tmp.join("src")?
         std.sys.Fs.make_dir_all("$dir/main/assets")?
-        std.sys.Clock.sleep(std.time.millis(20))
-        let before = moment(tmp.join("clock")?)?
+        let before = next_moment(tmp.join("clock")?)?
         assert !touched_since("$dir/main/assets", before)
         assert !touched_since("$dir/debug/assets", before)
         std.sys.Fs.remove_tree("$dir/main/assets")?
@@ -254,8 +253,7 @@ test "a file that went away while Gradle ran is noticed, one that was never ther
 
         let at = Paths { project: dir.clone(), app: "", variant: "debug", state: "$dir/s", home: "$dir/h", jvm: "$dir/j" }
         for i in [Input { kind: "entry", name: "debug/flag" }, Input { kind: "dir", name: "main" }, Input { kind: "tree", name: "main" }] {
-            std.sys.Clock.sleep(std.time.millis(20))
-            let started = moment(tmp.join("clock")?)?
+            let started = next_moment(tmp.join("clock")?)?
             assert !setup_touched(at, [i.clone()], started)
             let folder = if i.kind == "entry" { "$dir/debug" } else { "$dir/main" }
             std.sys.Fs.make_dir_all(folder)?
@@ -276,8 +274,7 @@ test "a file that went away while Gradle ran is noticed, one that was never ther
         std.sys.Fs.symlink("circle", "$dir/circle")?
         let inputs = [Input { kind: "dir", name: "../one" }, Input { kind: "file", name: "chain" }, Input { kind: "file", name: "link/f" }, Input { kind: "file", name: "circle" }]
         let exists = Input { kind: "entry", name: "../one" }
-        std.sys.Clock.sleep(std.time.millis(20))
-        let started = moment(tmp.join("clock")?)?
+        let started = next_moment(tmp.join("clock")?)?
         assert !setup_touched(at, inputs, started)
         std.sys.write_text(tmp.join("one/flag")?, "")?
         std.sys.Fs.remove(tmp.join("one/flag")?)?
@@ -463,8 +460,7 @@ test "what was written meanwhile counts as the same only when the paths are" {
         let marks: Vec<str> = []
         // Twice the same file, another one, and one that is only there for a moment.
         for edit in ["", "$folder/a", "$folder/a", file.clone(), "$folder/gone"] {
-            std.sys.Clock.sleep(std.time.millis(20))
-            let began = moment(tmp.join("clock")?)?
+            let began = next_moment(tmp.join("clock")?)?
             if !edit.is_empty() { std.sys.write_text(edit, "one")? }
             std.sys.Fs.remove("$folder/gone") ?? ()
             marks.push(written_since([folder.clone(), file.clone()], began))

@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      BLOOD: blood-0.0.19-linux-x86_64.tar.gz
+      BLOOD: blood-0.0.21-linux-x86_64.tar.gz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -21,8 +21,8 @@ jobs:
       - name: Install Blood
         run: |
           cd "$RUNNER_TEMP"
-          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.19/$BLOOD"
-          echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  $BLOOD" | sha256sum -c
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.21/$BLOOD"
+          echo "d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c  $BLOOD" | sha256sum -c
           mkdir blood && tar xzf "$BLOOD" -C blood
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - run: blood check
