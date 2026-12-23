@@ -18,7 +18,7 @@ fn make_tests(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.s
     std.sys.Fs.remove(list) ?? ()
     let untracked = read_own("${model_path(at)}.tests")?
     if !untracked.is_empty() { fail Failed { message: "Gradle couldn't tell what the setup of the tests depends on, so fix this and sync again: $untracked" } }
-    let began = std.sys.Clock.wall()
+    let began = next_moment(at.state)?
     let key = tests_key(at)?
     gradle(at, ["bloodyTests", "-Pbloody.base=${std.path.join(at.state, "base")}", "--no-configuration-cache"])?
     let unsupported = read_own(tests_path(at, "unsupported"))?
@@ -71,7 +71,7 @@ fn check(at: Paths, names: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, st
         let own = Model.of(setup, app.clone(), model)
         let known = known_in(own.classpath)
         known.append_move(app)
-        let began = std.sys.Clock.wall()
+        let began = moment(at.state)?
         let step = kotlin_step(tests, own, worker, known, began)?
         // Kotlin doesn't notice when a class in the tests gets another getter from a Java class of the app.
         // shortcut: any change to the outline of the app's Java recompiles all tests, find the affected ones if that gets slow.

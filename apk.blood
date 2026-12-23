@@ -106,7 +106,7 @@ fn make_base(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
     let start = std.sys.Clock.now()
     let model = read_model(at)?
     let list = base_path(at, "inputs.txt")
-    let began = std.sys.Clock.wall()
+    let began = next_moment(at.state)?
     let old = if is_synced(at)? && has_base(at)? { read_own(list)? } else { "" }
     std.sys.Fs.remove(list) ?? ()
     let setup = setup_key(at)
@@ -159,7 +159,7 @@ fn make_resources(at: Paths, worker: Worker, base: str, check: bool) -> bool nee
     let list = res_path(at, "inputs.txt")
     std.sys.Fs.remove(list) ?? ()
     let folders = inputs_in(base_path(at, "folders"))?
-    let began = std.sys.Clock.wall()
+    let began = moment(at.state)?
     let stamps = fingerprints(at, folders)?
     let request = std.bytes.Bytes.new()
     line(mut request, "dest", std.path.join(at.state, "res"))

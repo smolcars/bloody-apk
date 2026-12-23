@@ -68,7 +68,7 @@ fn sync(at: Paths, again: bool = false) needs { std.sys.Process, std.sys.Fs, std
     // From before Gradle runs, because the worker of a killed build may still change this.
     let head = sync_head(at)?
     let inputs = read_inputs(at)?
-    let began = std.sys.Clock.wall()
+    let began = next_moment(at.state)?
     let setup = fingerprints(at, inputs)?
 
     gradle(at, ["bloodyExport", "--no-configuration-cache"])?
@@ -142,6 +142,26 @@ fn setup_touched(at: Paths, inputs: [Input], time: std.time.Timestamp) -> bool n
         let ours = i.kind == "dir" || path == at.project || path.starts_with("${at.project}/")
         is_path(i) && (ours || !vague) && touched_since(path, time, deep, i.kind == "logic")
     }
+}
+
+/// Now, by the clock that stamps files, for `touched_since`. On Linux that clock only moves on every few milliseconds, so a file from right
+/// before can have the same stamp and count as touched.
+fn moment(folder: str) -> std.time.Timestamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let file = std.path.join(folder, "now")
+    std.sys.Fs.write_atomic(file, [])?
+    std.sys.Fs.stat(file)?.changed
+}
+
+/// The same, but later than the stamp of anything from before.
+fn next_moment(folder: str) -> std.time.Timestamp needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let last = moment(folder)?
+    let now = moment(folder)?
+    while now == last {
+        std.sys.Clock.sleep(std.time.millis(1))
+        now = moment(folder)?
+    }
+    now
 }
 
 /// Whether a link on the way to `path` was made or replaced, or one on the way to where such a link leads.

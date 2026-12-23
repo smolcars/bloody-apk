@@ -353,9 +353,9 @@ fn ksp_step(at: Paths, model: Model, worker: Worker, began: std.time.Timestamp) 
 
 /// Generates and compiles the code of the app or of another module. `Failed` when it has errors, which are already printed.
 fn compile_code(at: Paths, model: Model, worker: Worker) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
-    let ksp = if model.ksp.len() > 0 { ksp_step(at, model, worker, std.sys.Clock.wall())?.run(at, worker)? } else { Outcome.Unchanged }
+    let ksp = if model.ksp.len() > 0 { ksp_step(at, model, worker, moment(at.state)?)?.run(at, worker)? } else { Outcome.Unchanged }
     if ksp is .Failed { return .Failed }
-    let began = std.sys.Clock.wall()
+    let began = moment(at.state)?
     let kotlin = kotlin_step(at, model, worker, known_in(model.classpath), began)?.run(at, worker)?
     if kotlin is .Failed { return .Failed }
     let java = compile_java(at, model, worker, began)?

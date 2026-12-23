@@ -9,11 +9,11 @@ permissions:
 
 jobs:
   check:
-    # GitHub's own runners cost nothing for public repos.
-    runs-on: macos-latest
+    # GitHub's own runners cost nothing for public repos. Not a Mac, because GitHub often has none free.
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      BLOOD: blood-0.0.19-macos-arm64.tar.gz
+      BLOOD: blood-0.0.19-linux-x86_64.tar.gz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,7 +22,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.19/$BLOOD"
-          echo "7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128  $BLOOD" | shasum -a 256 -c
+          echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  $BLOOD" | sha256sum -c
           mkdir blood && tar xzf "$BLOOD" -C blood
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - run: blood check
