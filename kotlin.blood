@@ -6,6 +6,10 @@ pub struct Source {
     pub path: str
     pub stamp: str
     pub hash: str
+    /// The hash of the file without what is inside its functions, which nothing but its own compiler can see.
+    pub shape: str
+    /// The names of the classes in a Java file, or `*` for any.
+    pub names: str
 }
 
 /// Everything the last compile depended on.
@@ -19,6 +23,11 @@ pub struct State {
 /// A value no real hash equals, so whatever carries it counts as changed.
 const UNKNOWN: str = "-"
 
+fn Source.unknown(path: str) -> Source {
+    // The stamp too, or the old one coming back would bring the unknown hash with it.
+    Source { path: path.clone(), stamp: UNKNOWN.clone(), hash: UNKNOWN.clone(), shape: UNKNOWN.clone(), names: "*" }
+}
+
 fn State.empty() -> State { State { args: UNKNOWN.clone(), classpath: UNKNOWN.clone(), sources: [] } }
 
 fn State.parse(text: str) -> State {
@@ -26,11 +35,11 @@ fn State.parse(text: str) -> State {
     let lines = text.lines()
     if lines.len() == 0 { return out }
     let head = lines[0].split("\t")
-    if head.len() != 3 || head[0] != "bloody1" { return out }
+    if head.len() != 3 || head[0] != "bloody3" { return out }
     for i in 1..lines.len() {
         let f = lines[i].split("\t")
-        if f.len() != 3 { return State.empty() }
-        out.sources.push(Source { stamp: f[0].clone(), hash: f[1].clone(), path: f[2].clone() })
+        if f.len() != 5 { return State.empty() }
+        out.sources.push(Source { stamp: f[0].clone(), hash: f[1].clone(), shape: f[2].clone(), names: f[3].clone(), path: f[4].clone() })
     }
     out.args = head[1].clone()
     out.classpath = head[2].clone()
@@ -38,8 +47,8 @@ fn State.parse(text: str) -> State {
 }
 
 fn State.save(s: State, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text = "bloody1\t${s.args}\t${s.classpath}\n"
-    for f in s.sources { text.push("${f.stamp}\t${f.hash}\t${f.path}\n") }
+    let text = "bloody3\t${s.args}\t${s.classpath}\n"
+    for f in s.sources { text.push("${f.stamp}\t${f.hash}\t${f.shape}\t${f.names}\t${f.path}\n") }
     std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
 }
 
@@ -48,32 +57,49 @@ pub struct Changes {
     pub removed: Vec<str>
 }
 
-fn Changes.between(old: [Source], now: [Source]) -> Changes {
+/// A change inside a function only counts in Kotlin, and not even there with `shapes`.
+fn Changes.between(old: [Source], now: [Source], shapes: bool = false) -> Changes {
     let hashes: Map<str, str> = []
-    for s in old { hashes.insert(s.path.clone(), s.hash.clone()) }
+    for s in old { hashes.insert(s.path.clone(), if shapes || s.path.ends_with(".java") { s.shape.clone() } else { s.hash.clone() }) }
     let modified: Vec<str> = []
     for s in now {
         let before = hashes.remove(s.path) ?? UNKNOWN.clone()
-        if before != s.hash || before == UNKNOWN { modified.push(s.path.clone()) }
+        if before != (if shapes || s.path.ends_with(".java") { s.shape } else { s.hash }) || before == UNKNOWN { modified.push(s.path.clone()) }
     }
     let removed = [s.path.clone() for s in old if hashes.contains(s.path)]
     Changes { modified, removed }
 }
 
-/// Adds the Kotlin files that a changed Java file can affect, because Kotlin doesn't notice every use of something that is gone.
-/// `BuildConfig` has nothing but constants, so code has to name it or an alias of it. Any other class can be used without either.
-fn Changes.add_users(mut c: Changes, sources: [Source]) needs { std.sys.Fs } {
-    let java = [p.clone() for p in c.modified if p.ends_with(".java")]
-    for p in c.removed { if p.ends_with(".java") { java.push(p.clone()) } }
-    if java.len() == 0 { return }
-    let all = java.any { p => !p.ends_with("/BuildConfig.java") }
-    let kotlin = [s.path.clone() for s in sources if !s.path.ends_with(".java")]
+/// Adds the Kotlin files that a changed Java file may affect and that Kotlin doesn't notice itself: those that name one of its
+/// classes, or that of another Java file whose constants can depend on it. Kotlin does notice when code uses a class without
+/// naming it, such as through a function that returns one, but not when it uses a Java subclass of it.
+/// shortcut: a changed class with a Java subclass recompiles all Kotlin, find the affected files by their members if that gets slow.
+fn Changes.add_users(mut c: Changes, old: [Source], now: [Source]) needs { std.sys.Fs } {
+    let changed: Set<str> = []
+    for p in c.modified { if p.ends_with(".java") { changed.insert(p.clone()) } }
+    for p in c.removed { if p.ends_with(".java") { changed.insert(p.clone()) } }
+    if changed.len() == 0 { return }
+    let names: Vec<str> = []
+    for s in old { if changed.contains(s.path) { names.append_move(s.class_names()) } }
+    for s in now { if changed.contains(s.path) { names.append_move(s.class_names()) } }
+    let all = false
+    let java = [java_shape(std.text.from_utf8_lossy((try std.sys.Fs.read(s.path)).ok() ?? [])) for s in now if s.path.ends_with(".java")]
+    while true {
+        let more: Vec<str> = []
+        for o in java { if o.values && (names.any { n => o.text.contains(n) }) { more.append_move([n.clone() for n in o.names if !names.contains(n)]) } }
+        if more.len() == 0 { break }
+        names.append_move(more)
+    }
+    if names.contains("*") || (java.any { o => names.any { n => o.parents.contains(n) } }) { all = true }
+
     let users: Vec<str> = []
+    let kotlin = [s.path.clone() for s in now if !s.path.ends_with(".java")]
     for p in kotlin {
         // Nobody knows what is in a file that can't be read.
         let .Some(bytes) = (try std.sys.Fs.read(p)).ok() else { all = true; continue }
         let text = std.text.from_utf8_lossy(bytes)
-        if !text.contains("BuildConfig") { continue }
+        if !(names.any { n => text.contains(n) }) { continue }
+        // Then other files can name it another way.
         if text.contains("typealias") { all = true }
         users.push(p.clone())
     }
@@ -82,6 +108,8 @@ fn Changes.add_users(mut c: Changes, sources: [Source]) needs { std.sys.Fs } {
     }
 }
 
+fn Source.class_names(s: Source) -> Vec<str> { [n.clone() for n in s.names.split(" ") if !n.is_empty()] }
+
 /// What to remember while a compile runs. If it fails or is interrupted, the files it touched stay
 /// marked as changed even when their old text comes back, because the classes may be from either.
 fn State.pending(old: State, now: State, changes: Changes) -> State {
@@ -89,7 +117,11 @@ fn State.pending(old: State, now: State, changes: Changes) -> State {
     for p in changes.modified { touched.insert(p.clone()) }
     for p in changes.removed { touched.insert(p.clone()) }
     let sources = [s.clone() for s in old.sources if !touched.contains(s.path)]
-    for p in touched.items_view() { sources.push(Source { path: p.clone(), stamp: UNKNOWN.clone(), hash: UNKNOWN.clone() }) }
+    let names: Map<str, str> = []
+    for state in [old.clone(), now.clone()] {
+        for s in state.sources { if touched.contains(s.path) { names.insert(s.path.clone(), "${names.lookup(s.path) ?? ""} ${s.names}") } }
+    }
+    for p in touched.items_view() { sources.push(Source { names: names.remove(p) ?? "*", ..Source.unknown(p) }) }
     State {
         args: if old.args == now.args { now.args.clone() } else { UNKNOWN.clone() }
         classpath: if old.classpath == now.classpath { now.classpath.clone() } else { UNKNOWN.clone() }
@@ -104,19 +136,16 @@ fn State.doubt_edited(mut s: State, after: [Source]) {
     for f in after { stamps.insert(f.path.clone(), f.stamp.clone()) }
     for f in mut s.sources {
         if (stamps.remove(f.path) ?? "") != f.stamp {
-            // The stamp too, or the old one coming back would bring the unknown hash with it.
-            f.stamp = UNKNOWN.clone()
-            f.hash = UNKNOWN.clone()
+            f = Source.unknown(f.path)
         }
     }
     for f in after {
-        if stamps.contains(f.path) { s.sources.push(Source { path: f.path.clone(), stamp: UNKNOWN.clone(), hash: UNKNOWN.clone() }) }
+        if stamps.contains(f.path) { s.sources.push(Source.unknown(f.path)) }
     }
 }
 
 /// Every Kotlin and Java file under `dirs`, sorted by path. Reuses the hashes in `old` where the stamp matches.
-/// With `shapes`, the hash of a Kotlin file leaves out what is inside its functions.
-fn scan(dirs: [str], old: [Source], shapes: bool) -> Vec<Source> needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+fn scan(dirs: [str], old: [Source]) -> Vec<Source> needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
     let known: Map<str, u64> = []
     for i in 0..old.len() { known.insert(old[i].path.clone(), i) }
     let out: Vec<Source> = []
@@ -132,14 +161,16 @@ fn scan(dirs: [str], old: [Source], shapes: bool) -> Vec<Source> needs { std.sys
                 if path.contains("\n") || path.contains("\t") { fail Failed { message: "can't handle a tab or newline in a file name: $path" } }
                 // Stat before reading: an edit in between then shows up as a new stamp next time.
                 let stamp = file_stamp(path)?
-                let hash = match known.lookup(path) {
-                    .Some(i) if old[i].stamp == stamp => old[i].hash.clone()
+                match known.lookup(path) {
+                    .Some(i) if old[i].stamp == stamp => out.push(old[i].clone())
                     _ => {
                         let bytes = std.sys.Fs.read(path)?
-                        if shapes && e.name.ends_with(".kt") { hash_of(shape(std.text.from_utf8_lossy(bytes))) } else { hex(std.hash.blake3(bytes)) }
+                        let hash = hex(std.hash.blake3(bytes))
+                        let text = std.text.from_utf8_lossy(bytes)
+                        let outline = if e.name.ends_with(".java") { java_shape(text) } else { Outline.of(if e.name.ends_with(".kt") { shape(text) } else { text }) }
+                        out.push(Source { path, stamp, hash, shape: hash_of(outline.text), names: std.text.join(outline.names, " ") })
                     }
                 }
-                out.push(Source { path, stamp, hash })
             }
         }
     }
@@ -169,20 +200,58 @@ fn is_dir(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
     st.kind is .Dir
 }
 
-/// Changes whenever a classpath entry's contents could have.
-fn classpath_key(entries: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+/// What is in a folder somewhere in `root`, with `logic` except for what Gradle writes next to a build script.
+fn inside(dir: str, root: str, logic: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+    // A script among the sources is only a file to them, and `buildSrc` doesn't need one.
+    let module = logic && !"${dir[root.len()..]}/".contains("/src/") && (dir.ends_with("/buildSrc") || names.any { n => n == "build.gradle" || n == "build.gradle.kts" || n == "settings.gradle" || n == "settings.gradle.kts" })
+    [std.path.join(dir, n) for n in names if !(module && (n == "build" || n == ".gradle" || n == ".kotlin" || n == ".cxx"))]
+}
+
+/// Changes whenever a classpath entry's contents could have. `logic` is for folders with build scripts, which Gradle also writes to.
+fn classpath_key(entries: [str], logic: bool = false) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = ""
     for root in entries {
         let todo: Vec<str> = [root.clone()]
         while (try todo.pop()).ok() is .Some(path) {
             if !is_there(path) { continue }
             if target_stat(path)?.kind is .Dir {
-                for e in std.sys.Fs.list(path)? { todo.push(std.path.join(path, e.name)) }
+                todo.append_move(inside(path, root, logic)?)
                 // Its own time also changes when the same files are put back.
                 text.push("$path/\n")
                 continue
             }
             text.push("$path ${file_stamp(path)?}\n")
+        }
+    }
+    hash_of(text)
+}
+
+/// Stands for what was written in `entries` since `time`, and is empty when nothing was. A result that was made meanwhile may come
+/// from what was there for a moment. But a code generator can also write some of it itself, every time. So a result only counts
+/// once the same files and folders were written twice in a row.
+fn written_since(entries: [str], time: std.time.Timestamp) -> str needs { std.sys.Fs } {
+    let written: Vec<str> = []
+    let todo: Vec<str> = [e.clone() for e in entries]
+    while (try todo.pop()).ok() is .Some(path) {
+        if touched_since(path, time, false) { written.push(path.clone()) }
+        if (try target_stat(path)).ok() is .Some(st) && st.kind is .Dir { todo.append_move(inside(path, path, false) ?? []) }
+    }
+    written.sort_by { a, b => a.cmp(b) }
+    if written.is_empty() { "" } else { "again ${hash_of(std.text.join(written, "\n"))}" }
+}
+
+/// Changes with what is in these files and folders, but not when the same is written again. Some of them are written by KSP itself.
+fn content_key(entries: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ""
+    let todo: Vec<str> = [p.clone() for p in entries]
+    while (try todo.pop()).ok() is .Some(path) {
+        if !is_there(path) { continue }
+        if target_stat(path)?.kind is .Dir {
+            todo.append_move(inside(path, path, false)?)
+            text.push("$path/\n")
+        } else {
+            text.push("$path ${hex(std.hash.blake3(std.sys.Fs.read(path)?))}\n")
         }
     }
     hash_of(text)
@@ -199,6 +268,9 @@ pub struct Step {
     /// The request to the worker, without the sources.
     pub lines: Vec<str>
     pub dirs: Vec<str>
+    /// Files and folders that `args` knows the contents of, and when it looked at them.
+    pub reads: Vec<str>
+    pub began: std.time.Timestamp
     /// Whether changes inside function bodies don't matter.
     pub shapes: bool
 }
@@ -213,11 +285,15 @@ fn Step.run(s: Step, at: Paths, worker: Worker) -> Outcome needs { std.sys.Fs, s
     let state_path = std.path.join(dir, "state.txt")
     // shortcut: trusts that nobody edits files inside `out`, record their stamps if that ever happens.
     let old = if std.sys.Fs.exists(s.out)? { State.parse(std.sys.Fs.read_text(state_path) ?? "") } else { State.empty() }
-    let now = State { args: s.args.clone(), classpath: s.classpath.clone(), sources: scan(s.dirs, old.sources, s.shapes)? }
-    let changes = Changes.between(old.sources, now.sources)
-    changes.add_users(now.sources)
+    let now = State { args: s.args.clone(), classpath: s.classpath.clone(), sources: scan(s.dirs, old.sources)? }
+    let changes = Changes.between(old.sources, now.sources, s.shapes)
+    changes.add_users(old.sources, now.sources)
     let full = old.args != now.args
-    if !full && old.classpath == now.classpath && changes.modified.len() == 0 && changes.removed.len() == 0 { return .Unchanged }
+    if !full && old.classpath == now.classpath && changes.modified.len() == 0 && changes.removed.len() == 0 {
+        // `compile_java` goes by this, and cares about what is inside of Java's methods.
+        if old != now { now.save(state_path)? }
+        return .Unchanged
+    }
 
     std.sys.Fs.make_dir_all(s.out)?
     State.pending(old, now, changes).save(state_path)?
@@ -236,7 +312,9 @@ fn Step.run(s: Step, at: Paths, worker: Worker) -> Outcome needs { std.sys.Fs, s
 
     let ok = worker.ask(request)?
     if ok {
-        now.doubt_edited(scan(s.dirs, now.sources, s.shapes)?)
+        now.doubt_edited(scan(s.dirs, now.sources)?)
+        let written = written_since(s.reads, s.began)
+        if !written.is_empty() && old.args != written { now.args = written }
         now.save(state_path)?
     }
     let what = if full { "everything" } else { "${changes.modified.len()} changed, ${changes.removed.len()} removed" }
@@ -248,20 +326,24 @@ fn Step.run(s: Step, at: Paths, worker: Worker) -> Outcome needs { std.sys.Fs, s
 fn ksp_out(at: Paths) -> str { std.path.join(at.state, "ksp/out") }
 
 /// The code generators that run on the project's declarations.
-fn ksp_step(at: Paths, model: Model, worker: Worker) -> Step needs { std.sys.Fs } fails { std.sys.IoError } {
+fn ksp_step(at: Paths, model: Model, worker: Worker, began: std.time.Timestamp) -> Step needs { std.sys.Fs } fails { std.sys.IoError } {
     let jars: Vec<str> = []
     for l in model.ksp {
         for key in ["set\tLibraries=", "processor\t"] {
             if l.starts_with(key) && !l.contains(ksp_out(at)) { jars.push(l[key.len()..].clone()) }
         }
     }
+    let own = res_path(at, "compile-R.jar")
+    jars.retain { p => p != own }
+    let lines = model.ksp.clone()
+    lines.push("own	$own")
     // shortcut: a changed library reruns every processor on every file, tell KSP which classes changed if that gets slow.
-    // shortcut: files that processor options point to aren't tracked, add them to `jars` when a processor reads one.
-    let args = hash_of("${at.project}\n${worker.key}\n${classpath_key(jars)?}\n${std.text.join(model.ksp, "\n")}")
-    Step { name: "ksp", out: ksp_out(at), args, classpath: "", lines: model.ksp.clone(), dirs: model.kotlin_dirs.clone(), shapes: true }
+    // shortcut: a file that only the text of an option points to isn't tracked, like in Gradle. Add it to `jars` when a processor reads one.
+    let args = hash_of("${at.project}\n${worker.key}\n${content_key(model.compiler_inputs)?}\n${classpath_key(jars)?}\n${std.text.join(model.ksp, "\n")}")
+    Step { name: "ksp", out: ksp_out(at), args, classpath: classpath_key([own])?, lines, dirs: model.kotlin_dirs.clone(), reads: model.compiler_inputs.clone(), began, shapes: true }
 }
 
-fn kotlin_step(at: Paths, model: Model, worker: Worker) -> Step needs { std.sys.Fs } fails { std.sys.IoError } {
+fn kotlin_step(at: Paths, model: Model, worker: Worker, began: std.time.Timestamp) -> Step needs { std.sys.Fs } fails { std.sys.IoError } {
     let lines = ["arg\t$a" for a in model.kotlin_args]
     let present = [p.clone() for p in model.classpath if is_there(p)]
     lines.push("arg\t-classpath")
@@ -280,10 +362,12 @@ fn kotlin_step(at: Paths, model: Model, worker: Worker) -> Step needs { std.sys.
     Step {
         name: "kotlin"
         out: std.path.join(at.state, "kotlin/classes")
-        args: hash_of("${at.project}\n${worker.key}\n${classpath_key(libraries)?}\n${std.text.join(model.kotlin_args, "\n")}")
+        args: hash_of("${at.project}\n${worker.key}\n${content_key(model.compiler_inputs)?}\n${classpath_key(libraries)?}\n${std.text.join(model.kotlin_args, "\n")}")
         classpath: classpath_key(own)?
         lines
         dirs
+        reads: model.compiler_inputs.clone()
+        began
         shapes: false
     }
 }
@@ -300,11 +384,16 @@ fn build(at: Paths, apk: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.
         let worker = Worker.of(at, model)?
         // `R` comes with them. When this fails, Gradle knows better why, or manages.
         if !has_resources(at)? && !make_resources(at, worker, hash_of(read_own(base_path(at, "inputs.txt"))?), false)? { make_base(at)? }
-        let ksp = if model.ksp.len() > 0 { ksp_step(at, model, worker)?.run(at, worker)? } else { Outcome.Unchanged }
+        let ksp = if model.ksp.len() > 0 { ksp_step(at, model, worker, std.sys.Clock.wall())?.run(at, worker)? } else { Outcome.Unchanged }
         if ksp is .Failed { return false }
-        let kotlin = kotlin_step(at, model, worker)?.run(at, worker)?
+        let began = std.sys.Clock.wall()
+        let kotlin = kotlin_step(at, model, worker, began)?.run(at, worker)?
         if kotlin is .Failed { return false }
-        if ksp is .Unchanged && kotlin is .Unchanged {
+        let java = compile_java(at, model, worker, began)?
+        if java is .Failed { return false }
+        let hilt = compile_hilt(at, model, worker)?
+        if hilt is .Failed { return false }
+        if ksp is .Unchanged && kotlin is .Unchanged && java is .Unchanged && hilt is .Unchanged {
             // Resources edited just now may belong with the code that was just compiled.
             if !(is_synced(at)? && has_base(at)? && has_resources(at)?) { continue }
             if apk && !pack(at, model, worker)? { return false }

@@ -1,6 +1,6 @@
 namespace bloody
 
-fn src(path: str, hash: str) -> Source { Source { path: path.clone(), stamp: "1:1", hash: hash.clone() } }
+fn src(path: str, hash: str) -> Source { Source { path: path.clone(), stamp: "1:1", hash: hash.clone(), shape: hash.clone(), names: "" } }
 
 fn state(sources: Vec<Source>) -> State { State { args: "a", classpath: "c", sources: sources.clone() } }
 
@@ -13,7 +13,8 @@ test "changes: edited, added and deleted files" {
 fn affected(java: str, files: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     let c = Changes { modified: [], removed: [java.clone()] }
     let sources = [src(f, "1") for f in files]
-    c.add_users(sources)
+    let gone = Source { names: "Outer BuildConfig", ..src(java, "1") }
+    c.add_users([gone], sources)
     c.modified
 }
 
@@ -23,11 +24,36 @@ test "a changed Java file takes the Kotlin files along that may use it" {
         std.sys.write_text("b.kt", "val b = 1")?
         std.sys.write_text("alias.kt", "typealias B = one.BuildConfig")?
         assert affected("one/BuildConfig.java", ["a.kt", "b.kt"]) == ["a.kt"]
-        assert affected("one/Other.java", ["a.kt", "b.kt"]) == ["a.kt", "b.kt"]
         assert affected("one/BuildConfig.java", ["a.kt", "alias.kt", "b.kt"]) == ["a.kt", "alias.kt", "b.kt"]
         assert affected("one/BuildConfig.java", ["b.kt", "unreadable.kt"]) == ["b.kt", "unreadable.kt"]
         assert affected("one/A.kt", ["a.kt"]) == []
+        // The value goes from a class through another one to its subclass.
+        std.sys.write_text("Values.java", "class Values { static final boolean COPY = BuildConfig.DEBUG; }")?
+        std.sys.write_text("Child.java", "class Child extends Values {}")?
+        assert affected("one/BuildConfig.java", ["Child.java", "Values.java", "b.kt"]) == ["b.kt"]
     }
+}
+
+test "java: only what is inside of methods doesn't count" {
+    let outline = """
+        /** The class of all. */
+        class A extends B { @Note({1, 2}) int f(int x) throws E {} A() {} static {} int[] v = {1}; Run r = () -> { go(); };
+          @interface Note { int[] value() default {3}; } enum E { X {}, Y; } record P$(int a) { P {} } }
+        interface I { default char c() {} String s = "}"; }
+        """
+    let full = """
+        /** The class of all. */
+        class A extends B { @Note({1, 2}) int f(int x) throws E { if (x > 0) { return "{"; } } A() { this(1); } static { go(); } int[] v = {1}; Run r = () -> { go(); };
+          @interface Note { int[] value() default {3}; } enum E { X { int z; }, Y; } record P$(int a) { P { check(a); } } }
+        interface I { default char c() { return '{'; /* } /* */ } String s = "}"; }
+        """
+    let found = java_shape(full)
+    assert found.text == outline
+    assert found.names == ["A", "Note", "E", "P$", "I"]
+    assert found.parents == ["B", "{"]
+    assert java_shape("class A { String s = \"\\u007d\"; void f() { g(); } }").names == ["*"]
+    assert java_shape("class A { void f() { g();").names == ["*"]
+    assert java_shape("class $$Flags {}").names == ["$$Flags"]
 }
 
 test "an interrupted edit stays changed after its old text comes back" {
@@ -68,10 +94,10 @@ test "scan finds sources in order, skips missing folders and notices edits" {
         std.sys.write_text("s/x/B.kt", "b")?
         std.sys.write_text("s/A.java", "a")?
         std.sys.write_text("s/notes.txt", "n")?
-        let first = scan(["s", "missing"], [], false)?
+        let first = scan(["s", "missing"], [])?
         assert [f.path.clone() for f in first] == ["s/A.java", "s/x/B.kt"]
         std.sys.write_text("s/x/B.kt", "changed")?
-        assert Changes.between(first, scan(["s"], first, false)?).modified == ["s/x/B.kt"]
+        assert Changes.between(first, scan(["s"], first)?).modified == ["s/x/B.kt"]
     }
 }
 
@@ -80,17 +106,17 @@ test "an edit made and undone while compiling still counts as a change" {
         std.sys.Fs.make_dir_all("s")?
         std.sys.write_text("s/A.kt", "one")?
         std.sys.write_text("s/B.kt", "same")?
-        let compiled = state(scan(["s"], [], false)?)
+        let compiled = state(scan(["s"], [])?)
         std.sys.write_text("s/A.kt", "longer")?
         std.sys.write_text("s/New.kt", "gone before the next build")?
-        compiled.doubt_edited(scan(["s"], compiled.sources, false)?)
+        compiled.doubt_edited(scan(["s"], compiled.sources)?)
         std.sys.write_text("s/A.kt", "one")?
         std.sys.Fs.remove("s/New.kt")?
-        let again = scan(["s"], compiled.sources, false)?
+        let again = scan(["s"], compiled.sources)?
         let changes = Changes.between(compiled.sources, again)
         assert changes.modified == ["s/A.kt"]
         assert changes.removed == ["s/New.kt"]
-        assert Changes.between(again, scan(["s"], again, false)?).modified.len() == 0
+        assert Changes.between(again, scan(["s"], again)?).modified.len() == 0
     }
 }
 
@@ -108,12 +134,12 @@ test "a file or folder behind a link counts as changed when its target does" {
         std.sys.Fs.symlink("$shared/more", "$s/more")?
         std.sys.Fs.symlink("$shared/nothing", "$s/README.md")?
         // The second folder is in the first one too.
-        let first = scan([s.clone(), "$s/more"], [], false)?
+        let first = scan([s.clone(), "$s/more"], [])?
         let key = classpath_key(["$s/A.kt"])?
         assert first.len() == 2
         std.sys.write_text("$shared/A.kt", "longer")?
         std.sys.write_text("$shared/more/B.kt", "longer")?
-        assert Changes.between(first, scan([s.clone()], first, false)?).modified == ["$s/A.kt", "$s/more/B.kt"]
+        assert Changes.between(first, scan([s.clone()], first)?).modified == ["$s/A.kt", "$s/more/B.kt"]
         assert classpath_key(["$s/A.kt"])? != key
 
         // KSP makes its folder again on every run, which must not look like a changed library.
@@ -128,14 +154,14 @@ test "a file or folder behind a link counts as changed when its target does" {
         std.sys.write_text("$shared/C.kt", "LONGER")?
         let time = std.sys.FileTime.At { value: std.time.Timestamp { ns: 1 } }
         for f in ["A", "C"] { std.sys.Fs.set_times("$shared/$f.kt", time, time)? }
-        let second = scan([s.clone()], [], false)?
+        let second = scan([s.clone()], [])?
         std.sys.Fs.remove("$s/A.kt")?
         let before = std.sys.Clock.wall()
         assert !touched_since("$s/A.kt", before)
         std.sys.Fs.symlink("$shared/C.kt", "$s/A.kt")?
         assert touched_since("$s/A.kt", before)
         assert touched_since(s, before)
-        assert Changes.between(second, scan([s.clone()], second, false)?).modified == ["$s/A.kt"]
+        assert Changes.between(second, scan([s.clone()], second)?).modified == ["$s/A.kt"]
     }
 }
 
@@ -145,28 +171,31 @@ test "scan skips the files Gradle's default excludes do" {
         std.sys.write_text("s/A.kt", "a")?
         std.sys.write_text("s/._A.kt", "metadata")?
         std.sys.Fs.symlink("someone@host.123", "s/.#A.kt")?
-        assert [f.path.clone() for f in scan(["s"], [], false)?] == ["s/A.kt"]
+        assert [f.path.clone() for f in scan(["s"], [])?] == ["s/A.kt"]
     }
 }
 
 test "sync reads its own report, not a newer one from another build" {
     provide { std.sys.MemFs } {
         let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
-        for name in ["mine", "other"] { std.sys.Fs.make_dir_all("/p/s/build/project-/reports/configuration-cache/key/$name")? }
-        std.sys.write_text("/p/s/build/project-/reports/configuration-cache/key/mine/r.html", "has BLOODY_1")?
-        std.sys.write_text("/p/s/build/project-/reports/configuration-cache/key/other/r.html", "has BLOODY_2")?
+        for name in ["mine", "other"] { std.sys.Fs.make_dir_all("/p/s/build/project-1/reports/configuration-cache/key/$name")? }
+        std.sys.write_text("/p/s/build/project-1/reports/configuration-cache/key/mine/r.html", "has BLOODY_1")?
+        std.sys.write_text("/p/s/build/project-1/reports/configuration-cache/key/other/r.html", "has BLOODY_2")?
         assert take_report(at, "BLOODY_1")? == "has BLOODY_1"
         assert (try take_report(at, "BLOODY_1")).ok() is .None
-        assert std.sys.Fs.exists("/p/s/build/project-/reports/configuration-cache/key/other/r.html")?
+        assert std.sys.Fs.exists("/p/s/build/project-1/reports/configuration-cache/key/other/r.html")?
     }
 }
 
 test "report inputs keep files, entries and variables, once each" {
     provide { std.sys.Stdio.Null } {
         let row = r#"{"trace":[],"input":[{"text":"file "},{"name":"a.properties"}]}"#
-        let rest = r#"{"trace":[],"input":[{"text":"environment variable "},{"name":"CI"}]},{"trace":[],"input":[{"text":"file system entry "},{"name":"l.properties"}]},{"trace":[],"input":[{"text":"environment variable "},{"name":"BLOODY_1"}]},{"trace":[],"input":[{"text":"Gradle property "},{"name":"p"}]},{"trace":[]}]}"#
-        let html = "x // begin-report-data {\"diagnostics\":[$row,$row,$rest // end-report-data y"
-        assert report_inputs(html, "BLOODY_1")? == [Input { kind: "file", name: "a.properties" }, Input { kind: "env", name: "CI" }, Input { kind: "entry", name: "l.properties" }]
+        let rest = r#"{"trace":[],"input":[{"text":"environment variable "},{"name":"CI"}]},{"trace":[],"input":[{"text":"file system entry "},{"name":"l.properties"}]},{"trace":[],"input":[{"text":"environment variable "},{"name":"BLOODY_1"}]},{"trace":[],"input":[{"text":"Gradle property "},{"name":"p"}]},{"trace":[]}]"#
+        let old = "x // begin-report-data {\"diagnostics\":[$row,$row,$rest} // end-report-data y"
+        let new = "x <script type=\"application/json\" id=\"diagnostics\">\n[$row,$row,$rest\n</script> <script>y</script>"
+        for html in [old, new] {
+            assert report_inputs(html, "BLOODY_1")? == [Input { kind: "file", name: "a.properties" }, Input { kind: "env", name: "CI" }, Input { kind: "entry", name: "l.properties" }]
+        }
     }
 }
 
@@ -297,6 +326,37 @@ test "a sync goes stale when a file, variable or missing file changes" {
         let before = (fingerprint(at, tree)?, fingerprint(at, top)?)
         std.sys.write_text("/p/libs/sub/new.jar", "")?
         assert fingerprint(at, tree)? != before.0 && fingerprint(at, top)? == before.1
+
+        for dir in ["/p/lib/src", "/p/lib/build"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/p/lib/build.gradle", "")?
+        let module = Input { kind: "logic", name: "/p/lib" }
+        let clean = fingerprint(at, module)?
+        std.sys.write_text("/p/lib/build/out.jar", "")?
+        assert fingerprint(at, module)? == clean
+        std.sys.write_text("/p/lib/src/build", "")?
+        let edited = fingerprint(at, module)?
+        assert edited != clean
+        // What Gradle writes next to a build script, even where there is none.
+        std.sys.Fs.make_dir_all("/p/buildSrc/src")?
+        let logic = Input { kind: "logic", name: "/p/buildSrc" }
+        let unbuilt = fingerprint(at, logic)?
+        std.sys.write_text("/p/buildSrc/.gradle", "")?
+        assert fingerprint(at, logic)? == unbuilt
+        // This script is only a file, so there is no build folder next to it.
+        std.sys.Fs.make_dir_all("/p/lib/src/main/resources/build")?
+        std.sys.write_text("/p/lib/src/main/resources/build.gradle", "")?
+        let template = fingerprint(at, module)?
+        let assets = Input { kind: "stamp", name: "/p/lib/src/main/resources" }
+        let packed = fingerprint(at, assets)?
+        std.sys.write_text("/p/lib/src/main/resources/build/data", "")?
+        assert fingerprint(at, module)? != template && fingerprint(at, assets)? != packed
+
+        let read = Input { kind: "content", name: "/p/lib/src" }
+        let same = fingerprint(at, read)?
+        std.sys.write_text("/p/lib/src/main/resources/build/data", "")?
+        assert fingerprint(at, read)? == same
+        std.sys.write_text("/p/lib/src/main/resources/build/data", "more")?
+        assert fingerprint(at, read)? != same
     }
 }
 
@@ -351,5 +411,28 @@ test "resources go stale with their folders and with the base, unless Gradle mak
         std.sys.Fs.make_dir_all("/j")?
         std.sys.write_text("/j/Resources.java", "newer")?
         assert setup_key(at) != key
+    }
+}
+
+test "what was written meanwhile counts as the same only when the paths are" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let folder = tmp.join("folder")?
+        let file = tmp.join("file")?
+        std.sys.Fs.make_dir_all(folder)?
+        for f in [file.clone(), "$folder/a"] { std.sys.write_text(f, "one")? }
+        let marks: Vec<str> = []
+        // Twice the same file, another one, and one that is only there for a moment.
+        for edit in ["", "$folder/a", "$folder/a", file.clone(), "$folder/gone"] {
+            std.sys.Clock.sleep(std.time.millis(20))
+            let began = std.sys.Clock.wall()
+            if !edit.is_empty() { std.sys.write_text(edit, "one")? }
+            std.sys.Fs.remove("$folder/gone") ?? ()
+            marks.push(written_since([folder.clone(), file.clone()], began))
+        }
+        assert marks[0].is_empty()
+        assert marks[1] == marks[2]
+        for i in 2..5 { assert !marks[i].is_empty() && !(marks[i + 1..].any { m => m == marks[i] }) }
     }
 }

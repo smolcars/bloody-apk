@@ -80,6 +80,81 @@ fn body_of(t: [u8], after: u64) -> Option<u64> fails { NotFound } {
     .None
 }
 
+/// What the rest of the code can see of a file.
+pub struct Outline {
+    pub text: str
+    /// The classes in it, or `*` for any.
+    pub names: Vec<str>
+    /// What those extend and implement.
+    pub parents: Vec<str>
+    /// Whether anything in it has a value, which can be a constant.
+    pub values: bool
+}
+
+fn Outline.of(text: str) -> Outline { Outline { text: text.clone(), names: [], parents: [], values: true } }
+
+/// The same as `shape` for Java, whose methods never have a type that depends on what is in them.
+fn java_shape(text: str) -> Outline { (try java_outline(text)).ok() ?? Outline { names: ["*"], ..Outline.of(text) } }
+
+fn java_outline(text: str) -> Outline fails { NotFound } {
+    // Written like this, any character could be a bracket or a quote.
+    if text.contains("\\u00") { fail NotFound {} }
+    let t = std.bytes.of_str(text)
+    let out = ""
+    let names: Vec<str> = []
+    let parents: Vec<str> = []
+    let values = false
+    let kept: u64 = 0
+    let i: u64 = 0
+    let last = ""
+    // What the declaration up to here is, if not a method.
+    let class = false
+    let inherits = false
+    let value = false
+    while i < t.len() {
+        let end = token_end(t, i, true)?
+        let token = text[i..end]
+        if token == " " || token == "\t" || token == "\r" || token == "\n" || token.starts_with("//") || token.starts_with("/*") {
+            i = end
+            continue
+        }
+        let keyword = last == "class" || last == "interface" || last == "enum" || last == "record"
+        if keyword && (is_word(t[i]) || t[i] == '$') { names.push(token.clone()) }
+        if inherits { parents.push(token.clone()) }
+        match token {
+            "class" | "interface" | "enum" | "record" => class = true
+            "extends" | "implements" => inherits = class
+            "=" => {
+                value = true
+                values = true
+            }
+            ";" | "}" => {
+                class = false
+                value = false
+            }
+            "(" => end = group_end(t, i, true)?
+            "{" if !class => {
+                end = group_end(t, i, true)?
+                // `default` comes before the value of an annotation's element.
+                if !value && last != "default" {
+                    out.push(text[kept..i + 1])
+                    kept = end - 1
+                }
+            }
+            "{" => {
+                class = false
+                inherits = false
+                value = false
+            }
+            _ => {}
+        }
+        last = token.clone()
+        i = end
+    }
+    out.push(text[kept..])
+    Outline { text: out, names, parents, values }
+}
+
 /// Whether the code between `from` and `to` declares something a processor could look up, or annotates anything.
 fn declares(text: str, t: [u8], from: u64, to: u64) -> bool fails { NotFound } {
     let i = from
@@ -114,12 +189,12 @@ fn skip_blank(t: [u8], from: u64) -> (u64, bool) fails { NotFound } {
 }
 
 /// The end of the bracket group that opens at `from`.
-fn group_end(t: [u8], from: u64) -> u64 fails { NotFound } {
+fn group_end(t: [u8], from: u64, java: bool = false) -> u64 fails { NotFound } {
     let depth: u64 = 0
     let i = from
     while i < t.len() {
         let c = t[i]
-        i = token_end(t, i)?
+        i = token_end(t, i, java)?
         if c == '(' || c == '[' || c == '{' { depth += 1 }
         if c == ')' || c == ']' || c == '}' {
             depth -= 1
@@ -130,15 +205,15 @@ fn group_end(t: [u8], from: u64) -> u64 fails { NotFound } {
 }
 
 /// The end of the word, string, comment or single character at `i`. Fails when the code ends inside it.
-fn token_end(t: [u8], i: u64) -> u64 fails { NotFound } {
+fn token_end(t: [u8], i: u64, java: bool = false) -> u64 fails { NotFound } {
     let c = t[i]
     let j = i + 1
-    if is_word(c) {
-        while j < t.len() && is_word(t[j]) { j += 1 }
+    if is_word(c) || (java && c == '$') {
+        while j < t.len() && (is_word(t[j]) || (java && t[j] == '$')) { j += 1 }
         return j
     }
     match c {
-        '"' => return string_end(t, i)?
+        '"' => return string_end(t, i, java)?
         // `$$"..."` strings have their own rule for what is code inside.
         '$' => fail NotFound {}
         '`' | '\'' => {
@@ -159,7 +234,7 @@ fn token_end(t: [u8], i: u64) -> u64 fails { NotFound } {
             j += 1
             while depth > 0 {
                 if j + 1 >= t.len() { fail NotFound {} }
-                if t[j] == '/' && t[j + 1] == '*' {
+                if t[j] == '/' && t[j + 1] == '*' && !java {
                     depth += 1
                     j += 2
                 } else if t[j] == '*' && t[j + 1] == '/' {
@@ -175,12 +250,12 @@ fn token_end(t: [u8], i: u64) -> u64 fails { NotFound } {
     }
 }
 
-fn string_end(t: [u8], from: u64) -> u64 fails { NotFound } {
+fn string_end(t: [u8], from: u64, java: bool) -> u64 fails { NotFound } {
     let raw = peek(t, from + 1) == '"' && peek(t, from + 2) == '"'
     let i = from + if raw { 3 } else { 1 }
     while i < t.len() {
         let c = t[i]
-        if c == '$' && peek(t, i + 1) == '{' {
+        if c == '$' && peek(t, i + 1) == '{' && !java {
             i = group_end(t, i + 1)?
         } else if raw {
             if c == '"' && peek(t, i + 1) == '"' && peek(t, i + 2) == '"' {
@@ -188,7 +263,7 @@ fn string_end(t: [u8], from: u64) -> u64 fails { NotFound } {
                 while peek(t, i) == '"' { i += 1 }
                 return i
             }
-            i += 1
+            i += if c == '\\' && java { 2 } else { 1 }
         } else {
             if c == '"' { return i + 1 }
             if c == '\n' { fail NotFound {} }

@@ -110,19 +110,25 @@ fn make_resources(at: Paths, worker: Worker, base: str, check: bool) -> bool nee
     true
 }
 
+/// The folders with what is compiled and generated from the app's own code.
+fn app_classes(at: Paths, model: Model) -> Vec<str> {
+    let out: Vec<str> = [std.path.join(at.state, "kotlin/classes"), java_out(at), hilt_out(at)]
+    if model.ksp.len() > 0 { for kind in ["classes", "resources"] { out.push("${ksp_out(at)}/$kind") } }
+    move out
+}
+
 /// Adds the resources and the compiled code to the base APK and signs it. False when that fails with errors, which are already printed.
 fn pack(at: Paths, model: Model, worker: Worker) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
     let kotlin = read_own(std.path.join(at.state, "kotlin/state.txt"))?
-    for s in State.parse(kotlin).sources {
-        // Gradle compiles its own `BuildConfig`.
-        if s.path.ends_with(".java") && !(s.path.starts_with("${at.state}/build/") && s.path.ends_with("/BuildConfig.java")) {
-            fail not_in_apks("Java source files, such as ${s.path}")
-        }
-    }
     // What the compile started from decides what came out of it.
     let ksp = std.sys.Fs.read_text(std.path.join(at.state, "ksp/state.txt")) ?? ""
-    let key = hash_of("${worker.key}\n$kotlin\n$ksp\n${read_own(base_path(at, "inputs.txt"))?}\n${std.sys.Fs.read_text(res_path(at, "inputs.txt")) ?? ""}")
+    let setup = read_own(base_path(at, "setup"))?
+    // What the bytecode of the app's classes can depend on, besides each other.
+    let kinds = ["set\tboot=", "set\tlibrary=", "set\tdesugar="]
+    let around = [l[(l.find("=") ?? 0) + 1..].clone() for l in setup.lines() if kinds.any { k => l.starts_with(k) }]
+    let libraries = classpath_key(around)?
+    let key = hash_of("${worker.key}\n$libraries\n$kotlin\n$ksp\n${read_own(base_path(at, "inputs.txt"))?}\n${std.sys.Fs.read_text(res_path(at, "inputs.txt")) ?? ""}\n${read_own(java_key_path(at))?}\n${std.sys.Fs.read_text(hilt_key_path(at)) ?? ""}")
     let key_path = std.path.join(at.state, "app.key")
     if is_there(apk_path(at)) && (std.sys.Fs.read_text(key_path) ?? "") == key { return true }
 
@@ -131,10 +137,12 @@ fn pack(at: Paths, model: Model, worker: Worker) -> bool needs { std.sys.Fs, std
     line(mut request, "dest", apk_path(at))
     line(mut request, "work", std.path.join(at.state, "dex"))
     line(mut request, "set", "worker=${worker.key}")
-    request.push_str(read_own(base_path(at, "setup"))?)
-    line(mut request, "set", "classes=${std.path.join(at.state, "kotlin/classes")}")
-    if model.ksp.len() > 0 {
-        for kind in ["classes", "resources"] { line(mut request, "set", "classes=${ksp_out(at)}/$kind") }
+    line(mut request, "set", "libraries=$libraries")
+    request.push_str(setup)
+    for d in app_classes(at, model) { line(mut request, "set", "classes=$d") }
+    if !read_own(base_path(at, "changes"))?.is_empty() {
+        line(mut request, "set", "changes=${base_path(at, "changes")}")
+        line(mut request, "set", "code=${std.path.join(at.jvm, "Transform.java")}")
     }
     request.push_str("go\n")
     let ok = worker.ask(request)?

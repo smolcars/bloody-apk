@@ -1,0 +1,54 @@
+namespace bloody
+
+fn java_out(at: Paths) -> str { std.path.join(at.state, "java/classes") }
+
+/// A hash of everything that the Java classes were made from.
+fn java_key_path(at: Paths) -> str { std.path.join(at.state, "java/key") }
+
+/// The jars with the annotation processors that `javac` gets to run.
+fn processors(args: [str]) -> Vec<str> {
+    for i in 1..args.len() { if args[i - 1] == "-processorpath" { return args[i].split(":") } }
+    []
+}
+
+/// Compiles the app's Java, which can use its Kotlin and comes after it. Everything at once, whenever anything it sees changed.
+/// `began` is when Kotlin's part of the key was made.
+/// shortcut: a change to one Java file compiles all of them, only do the ones it affects if that gets slow.
+fn compile_java(at: Paths, model: Model, worker: Worker, began: std.time.Timestamp) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
+    let start = std.sys.Clock.now()
+    // What the Kotlin compile started from decides what came out of it, so this doesn't look at the Kotlin files again.
+    let State { args, sources, .. } = State.parse(read_own(std.path.join(at.state, "kotlin/state.txt"))?)
+    let java = [s.path.clone() for s in sources if s.path.ends_with(".java")]
+    for p in java {
+        if !(model.java_dirs.any { d => p.starts_with("$d/") }) { fail Failed { message: "$p is in a folder where Gradle's Java compile doesn't see it; move it to one for Java" } }
+    }
+    let classes = std.path.join(at.state, "kotlin/classes")
+    let present = [p.clone() for p in model.java_classpath if is_there(p) && p != classes]
+    let libraries = present.clone()
+    libraries.append_move(processors(model.java_args))
+    let seen = std.text.join(["${s.path} ${if s.path.ends_with(".java") { s.hash } else { s.shape }}" for s in sources], "\n")
+    let key = hash_of("${worker.key}\n$args\n${std.text.join(model.java_args, "\n")}\n${classpath_key(libraries)?}\n$seen")
+    let old = std.sys.Fs.read_text(java_key_path(at)) ?? ""
+    if is_there(java_out(at)) && old == key { return .Unchanged }
+
+    std.sys.Fs.make_dir_all(java_out(at))?
+    std.sys.Fs.remove(java_key_path(at)) ?? ()
+    let request = std.bytes.Bytes.new()
+    line(mut request, "set", "java=1")
+    line(mut request, "dest", java_out(at))
+    line(mut request, "work", std.path.join(at.state, "java/generated"))
+    for a in model.java_args { line(mut request, "arg", a) }
+    line(mut request, "arg", "-classpath")
+    present.push(classes)
+    line(mut request, "arg", std.text.join(present, ":"))
+    for p in java { line(mut request, "src", p) }
+    request.push_str("go\n")
+    let ok = worker.ask(request)?
+    // Otherwise it may not have read what `key` stands for, and has to be done again.
+    if ok && (sources.all { s => !s.path.ends_with(".java") || (file_stamp(s.path) ?? "") == s.stamp }) {
+        let written = written_since(model.compiler_inputs, began)
+        std.sys.Fs.write_atomic(java_key_path(at), std.bytes.of_str(if written.is_empty() || written == old { key } else { written }))?
+    }
+    std.sys.Stdio.eprintln("java: ${java.len()} files, ${if ok { "ok" } else { "failed" }} (${since(start)} ms)")
+    if ok { .Changed } else { .Failed }
+}

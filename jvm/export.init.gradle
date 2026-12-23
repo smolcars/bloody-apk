@@ -3,7 +3,24 @@
 // `-Pbloody.base=DIR bloodyBase` instead makes the variant's APK without the app's own code and resources, which `bloody` then adds.
 import groovy.json.JsonOutput
 
-def props = gradle.startParameter.projectProperties
+def top = gradle
+while (top.parent) top = top.parent
+def props = top.startParameter.projectProperties
+
+gradle.beforeProject { p ->
+    // Build folders of our own, so that nothing here changes the project's and its other builds don't change ours.
+    // `:a:b` and `:a-b` need different ones.
+    p.layout.buildDirectory.set(new File(props['bloody.build'], 'project' + p.buildTreePath.replace('-', '-0').replace(':', '-1')))
+}
+def under = { File f, parents -> parents.any { f.toPath().startsWith(it.toPath()) } }
+gradle.projectsEvaluated {
+    def moved = gradle.rootProject.allprojects.findAll { !under(it.layout.buildDirectory.get().asFile, [new File(props['bloody.build'])]) }
+    // Before any task runs, because those would write there.
+    if (moved) throw new GradleException("bloody: build scripts that move the build folder aren't supported yet: ${moved*.buildTreePath}")
+}
+// `buildSrc` and included builds, which only make plugins for the project.
+if (gradle.parent) return
+
 def wanted = props['bloody.variant']
 def cap = wanted.capitalize()
 def variants = [:]
@@ -12,8 +29,6 @@ def variants = [:]
 if (System.getProperty('bloody.mark')) System.getenv(System.getProperty('bloody.mark'))
 
 gradle.beforeProject { p ->
-    // Build folders of our own, so that nothing here changes the project's and its other builds don't change ours.
-    if (gradle.parent == null) p.layout.buildDirectory.set(new File(props['bloody.build'], 'project' + p.path.replace(':', '-')))
     p.pluginManager.withPlugin('com.android.application') {
         def ac = p.extensions.getByName('androidComponents')
         ac.onVariants(ac.selector().all()) { v -> if (v.name == wanted) variants[p.path] = v }
@@ -21,17 +36,13 @@ gradle.beforeProject { p ->
 }
 
 // Tasks from these packages are ones `bloody` knows how to replace; anything else is reported.
-def known = ['com.android.', 'org.jetbrains.kotlin.', 'com.google.devtools.ksp.', 'org.gradle.api.tasks.compile.JavaCompile']
+def known = ['com.android.', 'org.jetbrains.kotlin.', 'com.google.devtools.ksp.', 'org.gradle.api.tasks.compile.JavaCompile', 'dagger.hilt.android.plugin.task.']
 
 gradle.projectsEvaluated {
     if (variants.size() != 1) {
         throw new GradleException("bloody: expected one Android app with variant '$wanted', found ${variants.keySet()}")
     }
     def root = gradle.rootProject
-    def under = { File f, parents -> parents.any { f.toPath().startsWith(it.toPath()) } }
-    def moved = root.allprojects.findAll { !under(it.layout.buildDirectory.get().asFile, [new File(props['bloody.build'])]) }
-    // Before any task runs, because those would write there.
-    if (moved) throw new GradleException("bloody: build scripts that move the build folder aren't supported yet: ${moved*.path}")
     def app = root.project(variants.keySet().first())
     def v = variants[app.path]
     def files = root.allprojects*.buildFile + root.allprojects.collect { new File(it.projectDir, 'gradle.properties') } +
@@ -45,13 +56,18 @@ gradle.projectsEvaluated {
         void visitFileTree(File folder, org.gradle.api.tasks.util.PatternSet patterns, org.gradle.api.internal.file.FileTreeInternal tree) { trees << folder }
         void visitFileTreeBackedByFile(File file, org.gradle.api.internal.file.FileTreeInternal tree, org.gradle.api.internal.file.collections.FileSystemMirroringFileTree source) {}
     }
-    ([v.compileConfiguration, v.runtimeConfiguration] + app.configurations.findAll { it.name.startsWith('ksp') }).each {
+    ([v.compileConfiguration, v.runtimeConfiguration] + app.configurations.findAll { it.name =~ /^ksp|[aA]nnotationProcessor/ }).each {
         it.allDependencies.withType(FileCollectionDependency).each { it.files.visitStructure(folders) }
     }
-    new File(props['bloody.out'] + '.inputs').text = (files.collect { "file\t$it" } + trees.collect { "tree\t$it" }).join('\n')
+    def logic = [new File(root.projectDir, 'buildSrc')]
+    gradle.services.get(org.gradle.internal.build.BuildStateRegistry).visitBuilds { if (it.buildRootDir != root.projectDir) logic << it.buildRootDir }
+    new File(props['bloody.out'] + '.inputs').text =
+        (files.collect { "file\t$it" } + trees.collect { "tree\t$it" } + logic.unique().collect { "logic\t$it" }).join('\n')
 
     def ktProvider = app.tasks.named("compile${cap}Kotlin")
     def kspProvider = app.tasks.names.contains("ksp${cap}Kotlin".toString()) ? app.tasks.named("ksp${cap}Kotlin") : null
+
+    def javaProvider = app.tasks.named("compile${cap}JavaWithJavac")
 
     // The jars with `R`: the one that the app's code is compiled with, and the one that ends up in the APK.
     def link = app.tasks.named("process${cap}Resources")
@@ -62,9 +78,44 @@ gradle.projectsEvaluated {
     def visit
     visit = { task -> if (seen.add(task)) task.taskDependencies.getDependencies(task).each { visit(it) } }
 
+    // The files and the whole folders in a collection.
+    def seenFiles = [] as Set
+    def everything = new org.gradle.api.internal.file.FileCollectionStructureVisitor() {
+        void visitCollection(org.gradle.api.internal.file.FileCollectionInternal.Source source, Iterable<File> contents) { seenFiles.addAll(contents as List) }
+        void visitFileTree(File folder, org.gradle.api.tasks.util.PatternSet patterns, org.gradle.api.internal.file.FileTreeInternal tree) { seenFiles << folder }
+        void visitFileTreeBackedByFile(File file, org.gradle.api.internal.file.FileTreeInternal tree, org.gradle.api.internal.file.collections.FileSystemMirroringFileTree source) { seenFiles << file }
+    }
+    def partsOf = { some ->
+        seenFiles.clear()
+        some.visitStructure(everything)
+        seenFiles as List
+    }
+    def reads = { task -> partsOf(task.inputs.files) }
+    // What a compile task reads besides its sources and libraries, such as the files that its arguments are made from.
+    // shortcut: reading other files through a whole source folder looks like reading the sources, refuse it if a project does that.
+    def extras = { task, except, roots ->
+        def skipped = except.findAll { it.directory } + task.outputs.files.files + [new File(gradle.gradleUserHomeDir, 'caches'), new File(props['bloody.build'])]
+        (reads(task) - except - roots).findAll { !under(it, skipped) && !(under(it, roots) && it.name =~ /\.(kts?|java)$/) }*.path
+    }
+
     // The files of the libraries to compile with, an empty line and those to run with. Gradle's download cache has another path
     // for every content, so this tells two builds of a SNAPSHOT apart.
-    def jars = { [v.compileConfiguration, v.runtimeConfiguration].collect { it.incoming.artifacts.artifactFiles.files*.path.join('\n') }.join('\n\n') }
+    def isModule = { it instanceof org.gradle.api.artifacts.component.ProjectComponentIdentifier }
+    def downloads = { it.incoming.artifactView { view -> view.componentFilter { !isModule(it) } }.files.files }
+    def jars = { [v.compileConfiguration, v.runtimeConfiguration].collect { downloads(it)*.path.join('\n') }.join('\n\n') }
+
+    // The same list that Gradle hands to `javac`, without what `bloody` fills in.
+    def argsOf = { javac ->
+        def createSpec = JavaCompile.getDeclaredMethod('createSpec')
+        createSpec.accessible = true
+        def list = new org.gradle.api.internal.tasks.compile.JavaCompilerArgumentsBuilder(createSpec.invoke(javac))
+            .includeClasspath(false).includeSourceFiles(false).build().collect { it as String }
+        ['-d', '-s'].each { name ->
+            def i = list.indexOf(name)
+            if (i >= 0) (1..2).each { list.remove(i) }
+        }
+        list
+    }
 
     app.tasks.register('bloodyExport') { t ->
         // BuildConfig and R.jar come from Gradle until bloody builds them itself.
@@ -73,7 +124,8 @@ gradle.projectsEvaluated {
         t.dependsOn {
             // Has to happen before any task runs: Gradle hangs when a running task looks into the tasks of another module.
             visit(app.tasks.named("assemble$cap").get())
-            ktProvider.get().taskDependencies.getDependencies(ktProvider.get())
+            // One of Java's arguments depends on a file that `javaPreCompile` writes.
+            ktProvider.get().taskDependencies.getDependencies(ktProvider.get()) + app.tasks.named("javaPreCompile$cap").get()
         }
         t.doLast {
             def kt = ktProvider.get()
@@ -94,6 +146,9 @@ gradle.projectsEvaluated {
             argsObj.destination = null
             argsObj.classpath = null
             def args = cl.loadClass('org.jetbrains.kotlin.compilerRunner.ArgumentUtils').convertArgumentsToStringList(argsObj)
+
+            def javac = javaProvider.get()
+            def javaArgs = argsOf(javac)
 
             def custom = seen.findAll { task ->
                 def type = task.class.name - '_Decorated'
@@ -120,30 +175,48 @@ gradle.projectsEvaluated {
             def kotlinDirs = ksp ? ksp.javaSourceRoots.files*.path.unique() : own
 
             // Anything here could change what is compiled in a way `bloody` wouldn't notice.
-            def unsupported = gradle.includedBuilds.collect { "included build '$it.name'" }
-            unsupported.addAll([v.compileConfiguration, v.runtimeConfiguration].collectMany { it.incoming.resolutionResult.allComponents*.id }.unique()
-                .findAll { it instanceof org.gradle.api.artifacts.component.ProjectComponentIdentifier && it.projectPath != app.path }
-                .collect { "library module $it.projectPath" })
-            if (new File(root.projectDir, 'buildSrc').exists()) unsupported << 'buildSrc'
+            def unsupported = [v.compileConfiguration, v.runtimeConfiguration].collectMany { it.incoming.resolutionResult.allComponents*.id }.unique()
+                .findAll { isModule(it) && it.build.buildPath != ':' }.collect { "code from the included build $it.build.buildPath" }
             def sets = app.android.sourceSets
-            def filters = [kt.sourceFileFilter] + sets*.kotlin*.filter + sets*.java*.filter
+            def filters = [kt.sourceFileFilter, javac.patternSet] + sets*.kotlin*.filter + sets*.java*.filter
             def kotlin = ['**/*.kt', '**/*.kts']
-            if (filters.any { it.excludes || it.excludeSpecs || it.includeSpecs } || !kt.includes.containsAll(kotlin) ||
+            if (javac.includes || filters.any { it.excludes || it.excludeSpecs || it.includeSpecs } || !kt.includes.containsAll(kotlin) ||
                 !sets.every { it.kotlin.includes.containsAll(kotlin) && '**/*.java' in it.java.includes }) {
                 unsupported << 'including or excluding single source files'
             }
             def libraries = unsupported ? '' : jars()
-            def originals = v.compileConfiguration.incoming.artifacts.artifactFiles.files
+            def originals = downloads(v.compileConfiguration)
             def processors = ksp ? ksp.processorClasspath.files*.path : []
-            def reads = (kotlinDirs + kt.libraries.files*.path + originals*.path + processors).collect { new File(it).canonicalFile.toPath() }
-            (custom + seen.findAll { it instanceof JavaCompile || it.project != app }).each { task ->
+            def compiled = (kotlinDirs + kt.libraries.files*.path + originals*.path + processors).collect { new File(it).canonicalFile.toPath() }
+            (custom + seen.findAll { it instanceof JavaCompile }).findAll { it.project == app }.each { task ->
                 def made = task.outputs.files.files*.canonicalFile*.toPath()
-                if (reads.any { r -> made.any { r.startsWith(it) || it.startsWith(r) } }) unsupported << "code made by $task.path"
+                if (compiled.any { r -> made.any { r.startsWith(it) || it.startsWith(r) } }) unsupported << "code made by $task.path"
             }
-            // Gradle's own is whether the task is enabled. What another one reads can't be tracked.
-            [kt, kspProvider?.get()].findAll { it && it.onlyIf.specs.size() > 1 }.each { unsupported << "onlyIf conditions on $it.path" }
+            // Gradle's own is whether the task is enabled, and KSP's whether there are processors. What another one reads can't be tracked.
+            [kt, kspProvider?.get(), javac].findAll { it && it.onlyIf.specs.count { !it.spec.class.name.startsWith('com.google.devtools.ksp.') } > 1 }
+                .each { unsupported << "onlyIf conditions on $it.path" }
+            [kt, javac].findAll { !it.enabled }.each { unsupported << "turning off $it.path" }
             if (ksp && !ksp.sourceRoots.empty) unsupported << 'KSP without the Kotlin support built into the Android plugin'
             if (unfinished.any { it in ['kotlin', 'java'] }) unsupported << 'source code generated by a task that the Kotlin compile does not depend on'
+
+            if (app.tasks.names.contains("kapt${cap}Kotlin".toString())) unsupported << 'kapt'
+            if (javac.javaCompiler.present && javac.javaCompiler.get().metadata.installationPath.asFile.canonicalFile != new File(System.getProperty('java.home')).canonicalFile) {
+                unsupported << 'compiling Java with another version of Java than the one that runs Gradle'
+            }
+            if (javac.source.files*.path as Set != sources.findAll { it.endsWith('.java') }) unsupported << 'Java files that the Kotlin compile does not see'
+            def javaDirs = partsOf(javac.source)
+            def generated = ksp ? [new File(gradleKsp)] : []
+            def scanned = (own + kotlinDirs).collect { new File(it) } + generated
+            unsupported.addAll((partsOf(kt.sources) + partsOf(kt.javaSources) + javaDirs).unique().findAll { !under(it, scanned) }.collect { "source code in $it" })
+            def compilers = [kt, kspProvider?.get(), javac].findAll()
+            def tracked = kt.libraries.files + javac.classpath.files + (javac.options.annotationProcessorPath?.files ?: []) + processors.collect { new File(it) } + generated
+
+            // Such as Compose's list of stable classes. Gradle doesn't notice when that changes, but the compiler does read it.
+            def mentioned = args.collectMany { arg ->
+                // These can also be part of a file's name.
+                def cuts = [-1] + arg.findIndexValues { it in [',', '='] }*.intValue() + [arg.length()]
+                cuts.collectMany { from -> cuts.findAll { it > from }.collect { arg.substring(from + 1, it) } }
+            }.unique().findAll { it.startsWith('/') && new File(it).file && !under(new File(it), [new File(gradle.gradleUserHomeDir, 'caches')]) }
 
             def kspLines = []
             if (ksp) {
@@ -159,7 +232,16 @@ gradle.projectsEvaluated {
                 processors.each { kspLines << "processor\t$it" }
                 ksp.excludedProcessors.get().each { kspLines << "exclude\t$it" }
             }
-            if ((args + kspLines).any { it =~ /[\r\n]/ }) unsupported << 'a compiler or KSP option with a line break'
+            if ((args + javaArgs + kspLines).any { it =~ /[\r\n]/ }) unsupported << 'a compiler or KSP option with a line break'
+
+            // `jvm/Worker.java` talks to the compiler through Kotlin's build tools API. Since 2.4 that comes with adapters for older
+            // compilers, so those get this version of it instead of their own.
+            def buildTools = app.configurations.getByName('kotlinBuildToolsApiClasspath').files
+            def adapter = { app.configurations.detachedConfiguration(app.dependencies.create("org.jetbrains.kotlin:kotlin-build-tools-$it:2.4.21")).files }
+            def api = buildTools.findAll { it.name.startsWith('kotlin-build-tools-api-') }
+            if (api.any { it.name =~ /-2\.[0-2]\./ }) buildTools += adapter('compat')
+            if (api.any { it.name =~ /-2\.[0-3]\./ }) api = adapter('api')
+            api += buildTools.findAll { it.name.startsWith('kotlin-stdlib-') }
 
             def model = [
                 variant: v.name,
@@ -172,7 +254,6 @@ gradle.projectsEvaluated {
                 version_code: out.versionCode.orNull ?: 0,
                 version_name: out.versionName.orNull ?: '',
                 debuggable: v.debuggable,
-                build_config: v.buildConfigFields?.get()?.collect { k, f -> [name: k, kind: f.type, value: f.value.toString()] } ?: [],
                 kotlin_dirs: kotlinDirs,
                 res_dirs: dirs('res'),
                 asset_dirs: dirs('assets'),
@@ -188,9 +269,14 @@ gradle.projectsEvaluated {
                 android_tools: ['tools.r8.D8', 'zipflinger.ZipArchive', 'signflinger.SignedApk', 'apksig.ApkSigner']
                     .collect { v.class.classLoader.loadClass("com.android.$it").protectionDomain.codeSource.location.toURI().path }.unique(),
                 adb: app.extensions.getByName('androidComponents').sdkComponents.adb.get().asFile.path,
-                build_tools: app.configurations.getByName('kotlinBuildToolsApiClasspath').files*.path,
+                build_tools: buildTools*.path,
+                build_tools_api: api*.path,
                 kotlin_args: args,
                 classpath: kt.libraries.files*.path.collect(ours),
+                compiler_inputs: (compilers.collectMany { extras(it, tracked, scanned + javaDirs) } + mentioned).unique().sort(),
+                java_args: javaArgs,
+                java_dirs: javaDirs*.path.collect(ours),
+                java_classpath: javac.classpath.files*.path.collect(ours) - kt.destinationDirectory.get().asFile.path,
                 ksp: kspLines,
                 // Gradle never changes what is in its download cache.
                 // shortcut: newer versions of SNAPSHOT or `1.+` libraries only arrive with the next sync, sync daily if that matters.
@@ -208,10 +294,25 @@ gradle.projectsEvaluated {
     def dexBuilder = app.tasks.named("dexBuilder$cap")
     def mergeProjectDex = app.tasks.named("mergeProjectDex$cap")
     def pkg = app.tasks.named("package$cap")
-    def gradleCode = { [ktProvider, kspProvider].findAll().collectMany { it.get().outputs.files.files } }
+    def named = { names -> names.findAll { app.tasks.names.contains(it.toString()) }.collect { app.tasks.named(it) } }
+    def transform = named(["transform${cap}ClassesWithAsm"])[0]
+    def hilt = named(["hiltSync$cap", "hiltCollectClasses$cap", "hiltAggregateDeps$cap", "hiltJavaCompile$cap"])
+    def cover = named(["jacoco$cap"])[0]
+    def makeCode = [ktProvider, kspProvider, javaProvider, transform, cover].findAll() + hilt
+    def gradleCode = { makeCode.collectMany { it.get().outputs.files.files } }
+    // With the app's own classes in it, which `bloody` adds, this couldn't be resolved.
+    app.configurations.findByName("hiltCompileOnly$cap")?.dependencies?.clear()
     // Whatever these made earlier stays where it is, so it is also left out below.
-    [ktProvider, kspProvider, dexBuilder, mergeProjectDex].findAll().each { p -> p.configure { it.enabled = false } }
-    app.tasks.named("process${cap}JavaRes").configure { it.eachFile { f -> if (under(f.file, gradleCode())) f.exclude() } }
+    (makeCode + dexBuilder + mergeProjectDex).each { p -> p.configure { it.enabled = false } }
+    // Until 9.4 of the Android plugin, and since then.
+    if (app.tasks.names.contains("process${cap}JavaRes".toString())) {
+        app.tasks.named("process${cap}JavaRes").configure { it.eachFile { f -> if (under(f.file, gradleCode())) f.exclude() } }
+    } else {
+        app.tasks.named("compress${cap}JavaRes").configure {
+            def all = app.files(it.javaResFiles.from.toArray()).asFileTree
+            it.javaResFiles.setFrom(all.matching { p -> p.exclude { f -> under(f.file, gradleCode()) } })
+        }
+    }
     pkg.configure {
         def all = app.files(it.dexFolders.from.toArray())
         it.dexFolders.setFrom(all.filter { f -> !under(f, mergeProjectDex.get().outputs.files.files) })
@@ -230,16 +331,32 @@ gradle.projectsEvaluated {
             def dex = dexBuilder.get()
             def params = dex.dexParams
             def kotlinOut = ktProvider.get().destinationDirectory.get().asFile
-            def classes = dex.projectClasses.files
-            if (!(kotlinOut in classes)) unsupported << 'a plugin that changes compiled classes'
-            if (params.minSdkVersion.get() < 24) unsupported << 'Android versions before 7 (minSdk below 24)'
-            if (!params.desugarLibConfigFiles.files.empty) unsupported << 'core library desugaring'
+            def javaOut = javaProvider.get().destinationDirectory.get().asFile
+            def change = transform?.get()
+            // Its list leaves out folders that don't exist.
+            [kotlinOut, javaOut]*.mkdirs()
+            def takes = { it.is(dex) ? dex.projectClasses.files : it.is(change) ? it.inputClassesDir.files + it.inputJarsWithIdentity.inputJars.files : it.classesDir.files + it.jarsWithIdentity.inputJars.files }
+            def steps = [change, cover?.get(), dex].findAll()
+            def classes = takes(steps[0])
+            def visitors = change ? change.visitorsList.get()*.class*.superclass : []
+            // Without settings of its own, what a plugin does to a class only depends on the classes.
+            def plain = { c ->
+                def cl = change.class.classLoader
+                def api = cl.loadClass('com.android.build.api.instrumentation.AsmClassVisitorFactory')
+                cl.loadClass('com.google.common.reflect.TypeToken').of(c).getSupertype(api).type.actualTypeArguments[0].simpleName == 'None'
+            }
+            def gaps = steps.withIndex().tail().any { step, i -> !takes(step).every { f -> under(f, steps[i - 1].outputs.files.files) } }
+            if (gaps || !(kotlinOut in classes) || !(javaOut in classes) || change?.profilingTransforms?.getOrNull() || change?.excludes?.get()) unsupported << 'a plugin that changes compiled classes'
+            unsupported.addAll(visitors.findAll { !plain(it) }.collect { "a plugin that changes compiled classes with $it.name" })
+            if (params.minSdkVersion.get() < 21) unsupported << 'Android versions before 5 (minSdk below 21)'
+            if (!params.withDesugaring.get()) unsupported << 'Java 7'
+            if ([dex.subProjectClasses, dex.externalLibClasses, dex.mixedScopeClasses].any { !it.files.empty }) unsupported << 'a plugin that changes the classes of libraries'
             if (!params.useNoOpGlobalSyntheticsConsumer.get()) unsupported << 'turning off the global synthetics of the Android plugin'
             def key = v.signingConfig
             def schemes = new groovy.json.JsonSlurper().parse(pkg.get().signingConfigVersions.singleFile)
             // Only the well-known debug password, because `bloody` must never store a real one.
             if (key.storePassword.orNull != 'android' || key.keyPassword.orNull != 'android') unsupported << 'signing with anything but a debug key'
-            if (schemes.enableV1Signing || schemes.enableV4Signing || !schemes.enableV2Signing) unsupported << 'signing with v1 or v4'
+            if (schemes.enableV4Signing || !schemes.enableV2Signing) unsupported << 'signing without v2 or with v4'
             def apks = pkg.get().outputDirectory.get().asFile.listFiles().findAll { it.name.endsWith('.apk') }
             if (apks.size() != 1) unsupported << 'more than one APK for a variant'
 
@@ -254,7 +371,7 @@ gradle.projectsEvaluated {
             }
             lines << "set\tclasses=$res/R.jar" << "set\tresources=$res/linked.ap_"
 
-            // The rest of the app's own classes, such as `BuildConfig`. Copied, because Gradle may write new ones at any time.
+            // Classes of the app that neither compiler made. Copied, because Gradle may write new ones at any time.
             new File(base, 'classes').deleteDir()
             def rest = classes.findAll { it.exists() && !under(it, gradleCode()) } - rJar(link)
             rest.eachWithIndex { f, i ->
@@ -268,38 +385,71 @@ gradle.projectsEvaluated {
             new java.util.zip.ZipFile(ap).withCloseable { it.entries().each { e -> zip.delete(e.name) } }
             zip.close()
             lines << "set\tmin=${params.minSdkVersion.get()}"
+            params.desugarBootclasspath.files.each { lines << "set\tboot=$it" }
+            params.desugarClasspath.files.each { lines << "set\tlibrary=$it" }
+            params.desugarLibConfigFiles.files.each { lines << "set\tdesugar=$it" }
             lines << "set\tmodeling=${params.enableApiModeling.get()}"
+            if (cover) {
+                cover.get().jacocoAntTaskConfiguration.files.each { lines << "set\tcoverage=$it" }
+                cover.get().class.classLoader.loadClass('com.android.build.gradle.internal.tasks.JacocoTask$Action').COPY.patterns.each { lines << "set\tuncovered=${it.pattern()}" }
+            }
             app.tasks.named("merge${cap}JavaResource").get().excludes.get().each { lines << "set\texclude=$it" }
             lines << "set\tkeystore=${key.storeFile.orNull}"
             lines << "set\talias=${key.keyAlias.orNull}"
+            lines << "set\tv1=${schemes.enableV1Signing}"
             lines << "set\tv3=${schemes.enableV3Signing}"
 
+            def connect = []
+            def hiltReads = []
+            def find = hilt.collectEntries { [(it.name - cap): it.get()] }
+            if (find.hiltJavaCompile) {
+                def deps = find.hiltAggregateDeps
+                connect.addAll(argsOf(find.hiltJavaCompile).collect { "arg\t$it" })
+                connect.addAll(find.hiltJavaCompile.classpath.files.collect { "set\tlibrary=$it" })
+                connect.addAll(deps.compileClasspath.files.collect { "set\taggregated=$it" })
+                hiltReads = extras(find.hiltJavaCompile, find.hiltJavaCompile.classpath.files, [])
+                connect.addAll(hiltReads.collect { "set\tread=$it" })
+                connect << "set\tunvalidated=${deps.crossCompilationRootValidationDisabled.get()}"
+            } else if (hilt || visitors.any { it.name.startsWith('dagger.') }) unsupported << 'Hilt without its aggregating task'
+            new File(base, 'hilt').text = connect.collect { it + '\n' }.join('')
+
+            connect = visitors.collect { "set\tvisitor=$it.name" }
+            if (visitors) {
+                connect.addAll((change.runtimeClasspath.files + change.bootClasspath.files).collect { "set\thierarchy=$it" })
+                connect << "set\tapi=${change.asmApiVersion.get()}" << "set\tframes=${change.framesComputationMode.get()}"
+                def tools = [] as LinkedHashSet
+                change.visitorsList.get().each { visitor ->
+                    for (def cl = visitor.class.classLoader; cl; cl = cl.parent) if (cl instanceof URLClassLoader) tools.addAll(cl.URLs.collect { new File(it.toURI()) })
+                }
+                // The plugins only work with Gradle's own version of what they log with.
+                def (first, last) = new File(gradle.gradleHomeDir, 'lib').listFiles().findAll { it.name.endsWith('.jar') }.split { it.name =~ /^(gradle|slf4j)-/ }
+                connect.addAll((first + tools + last).collect { "set\ttool=$it" })
+            }
+            new File(base, 'changes').text = connect.collect { it + '\n' }.join('')
+
             // Everything the tasks above read that no other task made. Library downloads never change.
-            def seenFiles = [] as Set
-            def everything = new org.gradle.api.internal.file.FileCollectionStructureVisitor() {
-                void visitCollection(org.gradle.api.internal.file.FileCollectionInternal.Source source, Iterable<File> contents) { seenFiles.addAll(contents as List) }
-                void visitFileTree(File folder, org.gradle.api.tasks.util.PatternSet patterns, org.gradle.api.internal.file.FileTreeInternal tree) { seenFiles << folder }
-                void visitFileTreeBackedByFile(File file, org.gradle.api.internal.file.FileTreeInternal tree, org.gradle.api.internal.file.collections.FileSystemMirroringFileTree source) { seenFiles << file }
-            }
-            def reads = { task ->
-                seenFiles.clear()
-                task.inputs.files.visitStructure(everything)
-                seenFiles as List
-            }
-            def named = { names -> names.findAll { app.tasks.names.contains(it.toString()) }.collect { app.tasks.named(it).get() } }
             // These read the resources themselves, and the next ones only what is made of those.
-            def readers = named(["merge${cap}Resources", "package${cap}Resources", "generate${cap}Resources", "map${cap}SourceSetPaths"])
-            def makers = readers + named(["parse${cap}LocalResources", "generate${cap}RFile", "process${cap}Resources"])
+            def readers = named(["merge${cap}Resources", "package${cap}Resources", "generate${cap}Resources", "map${cap}SourceSetPaths"])*.get()
+            def makers = readers + named(["parse${cap}LocalResources", "generate${cap}RFile", "process${cap}Resources"])*.get()
             def parts = makers.collectMany { it.outputs.files.files }
-            def code = [ktProvider, kspProvider, dexBuilder, mergeProjectDex, app.tasks.named("compile${cap}JavaWithJavac")].findAll()*.get()
+            def code = (makeCode + dexBuilder + mergeProjectDex)*.get()
             def slow = []
-            def found = [] as TreeSet
+            def found = hiltReads.collect { new File(it) } as TreeSet
             // The navigation task claims whole folders, but only looks at the graphs in them, which are added below.
-            (seen - code - readers - named(["process${cap}NavigationResources"])).each { task ->
+            (seen - code - readers - named(["process${cap}NavigationResources"])*.get()).findAll { it.project == app }.each { task ->
                 def input = reads(task)
                 found.addAll(input)
                 if (!(task in makers) && task != pkg.get() && input.any { under(it, parts) }) slow << "$task.path"
             }
+            // What the other modules are made from. `seen` misses the tasks whose files are converted on their way here.
+            def states = gradle.services.get(org.gradle.api.internal.project.ProjectStateRegistry)
+            gradle.taskGraph.allTasks.findAll { it.project != app }.groupBy { it.project }.each { module, tasks ->
+                states.stateFor(module).applyToMutableState { tasks.each { found.addAll(reads(it)) } }
+            }
+            // A module can also hold a finished library, which no task makes.
+            [v.compileConfiguration, v.runtimeConfiguration].each { found.addAll(it.incoming.artifactView { view -> view.lenient(true); view.componentFilter(isModule) }.files.files) }
+            // These leave it to CMake to find out what changed.
+            unsupported.addAll(gradle.taskGraph.allTasks.findAll { it.class.name.contains('ExternalNativeBuild') }.collect { "C or C++ code built by $it.path" })
             def resFolders = [] as TreeSet
             app.android.sourceSets.findAll { !(it.name =~ /^(androidTest|test)/) }.each { s ->
                 resFolders.addAll(s.res.srcDirs)
@@ -346,7 +496,7 @@ gradle.projectsEvaluated {
             found.addAll(resFolders.collect { new File(it, 'navigation') })
             if (slow) found.addAll(readers.collectMany { reads(it) })
 
-            def made = seen.collectMany { it.outputs.files.files } + new File(gradle.gradleUserHomeDir, 'caches')
+            def made = seen.collectMany { it.outputs.files.files } + [new File(gradle.gradleUserHomeDir, 'caches'), new File(props['bloody.build'])]
             new File(base, 'inputs').text = found.findAll { !under(it, made) }.join('\n')
             new File(base, 'folders').text = resFolders.findAll { !under(it, made) }.join('\n')
             new File(base, 'resources').text = slow ? '' : recipe.collect { "set\t$it\n" }.join('')

@@ -1,0 +1,48 @@
+namespace bloody
+
+fn hilt_out(at: Paths) -> str { std.path.join(at.state, "hilt/classes") }
+
+/// A hash of everything that Hilt's classes were made from.
+fn hilt_key_path(at: Paths) -> str { std.path.join(at.state, "hilt/key") }
+
+/// Does what Hilt's Gradle plugin does after the app is compiled: generates the code that connects everything that Hilt found in the
+/// app and its libraries. The plugin also makes some of the app's classes extend generated ones, which happens in `pack`.
+/// `Unchanged` too for an app without Hilt.
+fn compile_hilt(at: Paths, model: Model, worker: Worker) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
+    let start = std.sys.Clock.now()
+    let setup = read_own(base_path(at, "hilt"))?
+    if setup.is_empty() {
+        // The app may have used it before.
+        std.sys.Fs.remove_tree(std.path.join(at.state, "hilt")) ?? ()
+        return .Unchanged
+    }
+    setup.push(read_own(base_path(at, "changes"))?)
+    let kinds = ["set\tlibrary=", "set\taggregated=", "set\tread="]
+    let libraries = [l[(l.find("=") ?? 0) + 1..].clone() for l in setup.lines() if kinds.any { k => l.starts_with(k) }]
+    let folders = app_classes(at, model)
+    folders.retain { d => d != hilt_out(at) }
+    for l in read_own(base_path(at, "setup"))?.lines() { if l.starts_with("set\tclasses=") { folders.push(l[12..].clone()) } }
+    // Hilt can't see the numbers in `R`, so new ones don't matter.
+    for d in folders { if d != res_path(at, "R.jar") && d.starts_with(base_path(at, "")) { libraries.push(d.clone()) } }
+    // Hilt sees the same of the app's classes as its Java. Without a key, those may be from either version of a file.
+    let java = std.sys.Fs.read_text(java_key_path(at)) ?? ""
+    let args = [l[4..].clone() for l in setup.lines() if l.starts_with("arg\t")]
+    libraries.append_move(processors(args))
+    let key = hash_of("${worker.key}\n$java\n${classpath_key(libraries)?}\n$setup")
+    if is_there(hilt_out(at)) && (std.sys.Fs.read_text(hilt_key_path(at)) ?? "") == key { return .Unchanged }
+
+    std.sys.Fs.make_dir_all(hilt_out(at))?
+    std.sys.Fs.remove(hilt_key_path(at)) ?? ()
+    let request = std.bytes.Bytes.new()
+    line(mut request, "set", "java=1")
+    line(mut request, "dest", hilt_out(at))
+    line(mut request, "work", std.path.join(at.state, "hilt/generated"))
+    for f in ["Hilt.java", "Transform.java"] { line(mut request, "set", "code=${std.path.join(at.jvm, f)}") }
+    request.push_str(setup)
+    for d in folders { line(mut request, "set", "classes=$d") }
+    request.push_str("go\n")
+    let ok = worker.ask(request)?
+    if ok && !java.is_empty() { std.sys.Fs.write_atomic(hilt_key_path(at), std.bytes.of_str(key))? }
+    std.sys.Stdio.eprintln("hilt: ${if ok { "ok" } else { "failed" }} (${since(start)} ms)")
+    if ok { .Changed } else { .Failed }
+}

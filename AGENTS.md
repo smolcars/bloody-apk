@@ -19,20 +19,20 @@ bloody-apk builds Android apps much faster than Gradle while people keep their G
 
 - The output must be what Gradle would have made, byte for byte where Gradle's own output is stable. Calling a stale or mixed result "ok" or "up to date" is the worst bug this tool can have.
 - When it is unclear whether something changed, do the work again. Assume that files change while a build runs, that a build can be killed at any point and that two can run at once.
-- Refuse a project that can't be built correctly, and say why. Never skip or guess silently. Gradle plugins are not supported.
+- Refuse a project that can't be built correctly, and say why. Never skip or guess silently. Gradle plugins are not supported in general, only the few whose work `jvm/export.init.gradle` recognizes, such as Hilt.
 - Anything Gradle reads to decide the setup has to be tracked, so that a change to it triggers a new sync.
 
 ## Stack and dependencies
 
 - Write the tool in [Blood](https://github.com/anomalyco/blood). It is young and changes often, so read its skill in `~/.blood/default/share/skill` and check signatures with `blood show --docs` instead of guessing.
-- Use Java only in `jvm/Worker.java` and `jvm/Resources.java`, because the Kotlin compiler, KSP and Android's own tools need a JVM. `Resources.java` is separate because it is compiled against the project's own Android Gradle Plugin. Use Groovy only in `jvm/export.init.gradle`, because only Gradle can read its own files.
+- Use Java only in `jvm/`, because the Kotlin compiler, KSP and Android's own tools need a JVM. All but `Worker.java` is separate because the worker compiles it against the project's own Android Gradle Plugin and Hilt. Use Groovy only in `jvm/export.init.gradle`, because only Gradle can read its own files.
 - Those tools and their versions come from the project being built. Don't bundle or pin them.
 - Prefer the standard library. Add a dependency only for a concrete need that it can't meet.
 
 ## Safety and privacy
 
 - Write only to the project's `.gradle/bloody` folder and to `~/.bloody`. Never change a project's own files.
-- Build scripts read secrets from the environment and from local files. Store hashes of those values, and never print them.
+- Build scripts read secrets from the environment and from local files. Store hashes of those values, and never print them. The one exception is what the build scripts give a compiler as an argument: the compiler needs it as it is, so it is kept in the project's `.gradle/bloody`.
 - This repo is public. Keep secrets, personal paths and code from private apps out of commits, tests and issues.
 
 ## Verification
