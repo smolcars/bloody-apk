@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# bloody-gradle
+# bloody-apk
 
 **Build Android apps fast, without changing your project.**
 
@@ -50,8 +50,8 @@ the same, byte for byte.
 You need [Blood](https://github.com/anomalyco/blood), Java 17 or later, and an app that already builds with `./gradlew`.
 
 ```sh
-git clone https://github.com/smolcars/bloody-gradle
-cd bloody-gradle
+git clone https://github.com/smolcars/bloody-apk
+cd bloody-apk
 blood build -o bloody
 ./bloody kotlin ~/my-app debug
 ```
@@ -59,7 +59,7 @@ blood build -o bloody
 The first run takes a while, because it asks Gradle for the setup and compiles everything. Run it again after an edit
 and it compiles only what changed. `debug` is the build variant.
 
-bloody keeps its files in your project's `.gradle/bloody` folder and in `~/.bloody`. Delete both to remove every trace.
+bloody keeps its files in your project's `.gradle/bloody` folder and in `~/.bloody`. Delete both to remove it.
 
 ## How it works
 
