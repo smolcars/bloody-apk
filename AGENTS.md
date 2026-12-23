@@ -1,6 +1,6 @@
 # Working on bloody-apk
 
-bloody-apk builds Android apps much faster than Gradle while people keep their Gradle files. Gradle runs only to read a project's setup. Read [the README](README.md) and the comments at the top of the files you touch before changing behavior.
+bloody-apk builds Android apps much faster than Gradle while people keep their Gradle files. Gradle runs only to read a project's setup and, for now, to build its resources. Read [the README](README.md) and the comments at the top of the files you touch before changing behavior.
 
 ## Before coding
 
@@ -25,8 +25,8 @@ bloody-apk builds Android apps much faster than Gradle while people keep their G
 ## Stack and dependencies
 
 - Write the tool in [Blood](https://github.com/anomalyco/blood). It is young and changes often, so read its skill in `~/.blood/default/share/skill` and check signatures with `blood show --docs` instead of guessing.
-- Use Java only in `jvm/Worker.java`, because the Kotlin compiler and KSP need a JVM. Use Groovy only in `jvm/export.init.gradle`, because only Gradle can read its own files.
-- The compiler, KSP and their versions come from the project being built. Don't bundle or pin them.
+- Use Java only in `jvm/Worker.java`, because the Kotlin compiler, KSP and Android's dex and signing tools need a JVM. Use Groovy only in `jvm/export.init.gradle`, because only Gradle can read its own files.
+- Those tools and their versions come from the project being built. Don't bundle or pin them.
 - Prefer the standard library. Add a dependency only for a concrete need that it can't meet.
 
 ## Safety and privacy

@@ -1,3 +1,20 @@
+import com.android.apksig.util.RunnablesExecutor;
+import com.android.signflinger.SignedApk;
+import com.android.signflinger.SignedApkOptions;
+import com.android.tools.r8.AssertionsConfiguration;
+import com.android.tools.r8.ByteDataView;
+import com.android.tools.r8.CompilationMode;
+import com.android.tools.r8.D8;
+import com.android.tools.r8.D8Command;
+import com.android.tools.r8.DesugarGraphConsumer;
+import com.android.tools.r8.DexFilePerClassFileConsumer;
+import com.android.tools.r8.Diagnostic;
+import com.android.tools.r8.DiagnosticsHandler;
+import com.android.tools.r8.OutputMode;
+import com.android.tools.r8.origin.Origin;
+import com.android.tools.r8.origin.PathOrigin;
+import com.android.zipflinger.BytesSource;
+import com.android.zipflinger.ZipArchive;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.ByteArrayOutputStream;
@@ -5,6 +22,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.ObjectOutputStream;
 import java.io.PrintStream;
+import java.io.UncheckedIOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.StandardProtocolFamily;
@@ -17,18 +35,31 @@ import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.PathMatcher;
 import java.nio.file.StandardCopyOption;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.ServiceLoader;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.zip.Deflater;
+import java.util.zip.ZipFile;
 import org.jetbrains.kotlin.buildtools.api.BaseIncrementalCompilationConfiguration;
 import org.jetbrains.kotlin.buildtools.api.CompilationResult;
 import org.jetbrains.kotlin.buildtools.api.KotlinLogger;
@@ -40,7 +71,7 @@ import org.jetbrains.kotlin.buildtools.api.jvm.operations.JvmClasspathSnapshotti
 import org.jetbrains.kotlin.buildtools.api.jvm.operations.JvmCompilationOperation;
 
 /**
- * Keeps the Kotlin compiler loaded between builds. Args: SOCKET SNAPSHOT_DIR IMPL_CLASSPATH.
+ * Keeps the Kotlin compiler loaded between builds. Args: SOCKET IMPL_CLASSPATH.
  *
  * <p>A request is "key<TAB>value" lines ending with "go". The reply is compiler output, then one line starting with NUL
  * that says "ok" or "fail".
@@ -50,9 +81,8 @@ public final class Worker {
 
     public static void main(String[] args) throws Exception {
         Path socket = Path.of(args[0]);
-        Path snapshots = Files.createDirectories(Path.of(args[1]));
         List<Path> impl = new ArrayList<>();
-        for (String entry : args[2].split(File.pathSeparator)) impl.add(Path.of(entry));
+        for (String entry : args[1].split(File.pathSeparator)) impl.add(Path.of(entry));
         KotlinToolchains kotlin = KotlinToolchains.loadImplementation(impl);
 
         Files.deleteIfExists(socket);
@@ -63,7 +93,7 @@ public final class Worker {
             while (selector.select(IDLE_MS) > 0) {
                 selector.selectedKeys().clear();
                 try (SocketChannel client = server.accept()) {
-                    if (client != null) serve(kotlin, snapshots, client);
+                    if (client != null) serve(kotlin, client);
                 } catch (IOException e) {
                     System.err.println("client went away: " + e);
                 }
@@ -74,7 +104,7 @@ public final class Worker {
         System.exit(0);
     }
 
-    static void serve(KotlinToolchains kotlin, Path snapshots, SocketChannel client) throws IOException {
+    static void serve(KotlinToolchains kotlin, SocketChannel client) throws IOException {
         client.configureBlocking(true);
         BufferedReader in = new BufferedReader(Channels.newReader(client, StandardCharsets.UTF_8));
         BufferedWriter out = new BufferedWriter(Channels.newWriter(client, StandardCharsets.UTF_8));
@@ -82,7 +112,8 @@ public final class Worker {
         if (request == null) return;
         boolean ok = false;
         try {
-            ok = request.ksp.isEmpty() ? compile(kotlin, snapshots, request, out) : generate(request, out);
+            if (request.settings.containsKey("base")) ok = pack(request, out);
+            else ok = request.ksp.isEmpty() ? compile(kotlin, request, out) : generate(request, out);
         } catch (Exception | LinkageError e) {
             e.printStackTrace();
             out.write("e: worker failed: " + (e instanceof InvocationTargetException ? e.getCause() : e) + "\n");
@@ -97,15 +128,19 @@ public final class Worker {
         boolean full;
         final List<String> args = new ArrayList<>();
         final List<Path> sources = new ArrayList<>();
-        /** In classpath order: when two entries hold the same class, the first one wins. */
-        final Map<Path, ClassSnapshotGranularity> classpath = new LinkedHashMap<>();
+        /** The jars with the app's own {@code R}. A change to anything else on the classpath comes with "full". */
+        final List<Path> own = new ArrayList<>();
         final List<File> modified = new ArrayList<>(), removed = new ArrayList<>();
         /** KSP's jars. Without any, this is a Kotlin compile. */
         final List<File> ksp = new ArrayList<>();
         final List<File> processors = new ArrayList<>();
         final List<String> excluded = new ArrayList<>();
-        /** Values for the setters of KSP's configuration, by name. */
+        /** Values for the setters of KSP's configuration, or for {@link Worker#pack}, by name. */
         final Map<String, List<String>> settings = new LinkedHashMap<>();
+
+        String setting(String name) {
+            return settings.get(name).get(0);
+        }
 
         boolean present() {
             return sources.stream().allMatch(Files::exists);
@@ -124,8 +159,7 @@ public final class Worker {
                     case "full" -> r.full = true;
                     case "arg" -> r.args.add(value);
                     case "src" -> r.sources.add(Path.of(value));
-                    case "lib" -> r.classpath.putIfAbsent(Path.of(value), ClassSnapshotGranularity.CLASS_LEVEL);
-                    case "own" -> r.classpath.putIfAbsent(Path.of(value), ClassSnapshotGranularity.CLASS_MEMBER_LEVEL);
+                    case "own" -> r.own.add(Path.of(value));
                     case "mod" -> r.modified.add(new File(value));
                     case "del" -> r.removed.add(new File(value));
                     case "jar" -> r.ksp.add(new File(value));
@@ -142,7 +176,7 @@ public final class Worker {
         }
     }
 
-    static boolean compile(KotlinToolchains kotlin, Path cache, Request r, BufferedWriter out) throws Exception {
+    static boolean compile(KotlinToolchains kotlin, Request r, BufferedWriter out) throws Exception {
         JvmPlatformToolchain jvm = JvmPlatformToolchain.from(kotlin);
         Files.createDirectories(r.dest);
         Files.createDirectories(r.work);
@@ -151,10 +185,21 @@ public final class Worker {
         Path running = r.work.resolveSibling("running");
         boolean full = r.full || Files.exists(running);
         if (full && !r.full) out.write("the last compile didn't finish cleanly, so everything is recompiled\n");
+        // Kotlin finds the code that used a member of R's classes, but not always the code that used a class that is gone.
+        List<String> classes = new ArrayList<>();
+        for (Path jar : r.own) try (ZipFile zip = new ZipFile(jar.toFile())) { zip.stream().forEach(e -> classes.add(e.getName())); }
+        Path last = r.work.resolveSibling("R.txt");
+        full |= !Files.exists(last) || !Files.readAllLines(last).equals(classes);
         Files.writeString(running, "");
         try (KotlinToolchains.BuildSession session = kotlin.createBuildSession()) {
             List<Path> snapshots = new ArrayList<>();
-            for (var e : r.classpath.entrySet()) snapshots.add(snapshot(session, jvm, cache, e.getKey(), e.getValue()));
+            for (Path jar : r.own) {
+                var op = jvm.classpathSnapshottingOperationBuilder(jar);
+                op.set(JvmClasspathSnapshottingOperation.GRANULARITY, ClassSnapshotGranularity.CLASS_MEMBER_LEVEL);
+                Path file = r.work.resolveSibling("R" + snapshots.size() + ".snap");
+                session.executeOperation(op.build()).saveSnapshot(file.toFile());
+                snapshots.add(file);
+            }
 
             JvmCompilationOperation.Builder op = jvm.jvmCompilationOperationBuilder(r.sources, r.dest);
             op.getCompilerArguments().applyArgumentStrings(r.args);
@@ -169,6 +214,7 @@ public final class Worker {
             var result = session.executeOperation(op.build(), kotlin.createInProcessExecutionPolicy(), new ClientLogger(out));
             boolean ok = result == CompilationResult.COMPILATION_SUCCESS;
             if (!r.present()) return false;
+            if (ok) Files.write(last, classes);
             if (ok || result == CompilationResult.COMPILATION_ERROR) Files.delete(running);
             return ok;
         }
@@ -257,6 +303,190 @@ public final class Worker {
         return pairs;
     }
 
+    /** The number of dex files the app's own classes are spread over, so that a change only redoes one of them. */
+    static final int GROUPS = 16;
+
+    /** Turns the app's classes into dex files, adds those to the APK that Gradle made without them, and signs it. */
+    static boolean pack(Request r, BufferedWriter out) throws Exception {
+        // Read the way Android's packaging does it: `META-INF/*` means the one at the top.
+        List<PathMatcher> excludes = r.settings.getOrDefault("exclude", List.of()).stream()
+            .map(e -> FileSystems.getDefault().getPathMatcher("glob:" + (e.startsWith("/") || e.startsWith("*") ? e : "/" + e))).toList();
+        Map<String, Callable<byte[]>> classes = new TreeMap<>(), others = new TreeMap<>();
+        for (String entry : r.settings.get("classes")) {
+            for (var file : files(Path.of(entry)).entrySet()) {
+                String name = file.getKey();
+                boolean isClass = name.endsWith(".class");
+                if (!isClass && excludes.stream().anyMatch(e -> e.matches(Path.of("/" + name)))) continue;
+                if ((isClass ? classes : others).put(name, file.getValue()) != null) throw new IOException("the app has two files " + name);
+            }
+        }
+
+        // Everything in `work` is named after the hash of what it was made from, so nothing there can be out of date.
+        Files.createDirectories(r.work);
+        byte[] settings = (r.setting("worker") + " " + r.setting("min") + " " + r.setting("modeling")).getBytes(StandardCharsets.UTF_8);
+        Map<String, String> hashes = new ConcurrentHashMap<>();
+        Map<String, byte[]> fresh = new ConcurrentHashMap<>();
+        for (var failed : classes.entrySet().parallelStream().map(c -> {
+            try {
+                byte[] bytes = c.getValue().call();
+                String hash = hash(settings, bytes);
+                hashes.put(c.getKey(), hash);
+                if (!Files.exists(r.work.resolve(hash))) fresh.put(c.getKey(), bytes);
+                return null;
+            } catch (Exception e) {
+                return e;
+            }
+        }).filter(Objects::nonNull).toList()) throw failed;
+        if (!fresh.isEmpty()) dex(r, fresh, hashes, out);
+
+        List<List<String>> groups = new ArrayList<>();
+        for (int i = 0; i < GROUPS; i++) groups.add(new ArrayList<>());
+        // An inner class goes with its outer one, because the two are usually compiled together.
+        for (String name : classes.keySet()) groups.get(Math.floorMod(name.replaceAll("[$.].*", "").hashCode(), GROUPS)).add(hashes.get(name));
+        Set<String> used = new HashSet<>(hashes.values());
+        List<Path> dexes = new ArrayList<>();
+        for (List<String> group : groups) {
+            if (group.isEmpty()) continue;
+            Path folder = r.work.resolve("group-" + hash(String.join(" ", group).getBytes(StandardCharsets.UTF_8)));
+            used.add(folder.getFileName().toString());
+            if (!Files.exists(folder)) merge(r, group, folder, out);
+            try (var files = Files.list(folder)) {
+                dexes.addAll(files.sorted().toList());
+            }
+        }
+
+        Path apk = r.dest.resolveSibling(r.dest.getFileName() + ".new");
+        Files.copy(Path.of(r.setting("base")), apk, StandardCopyOption.REPLACE_EXISTING);
+        KeyStore store = KeyStore.getInstance(new File(r.setting("keystore")), DEBUG_PASSWORD);
+        var key = (KeyStore.PrivateKeyEntry) store.getEntry(r.setting("alias"), new KeyStore.PasswordProtection(DEBUG_PASSWORD));
+        Set<String> taken = ZipArchive.listEntries(apk).keySet();
+        try (SignedApk zip = new SignedApk(apk.toFile(), new SignedApkOptions.Builder()
+                .setName("CERT").setPrivateKey(key.getPrivateKey()).setCertificates(List.of((X509Certificate) key.getCertificate()))
+                .setV1Enabled(false).setV2Enabled(true).setV3Enabled(r.setting("v3").equals("true"))
+                .setMinSdkVersion(Integer.parseInt(r.setting("min"))).setExecutor(RunnablesExecutor.MULTI_THREADED).build())) {
+            int number = 1;
+            for (Path dex : dexes) {
+                String name;
+                do name = "classes" + (number == 1 ? "" : number) + ".dex"; while (number++ > 0 && taken.contains(name));
+                // Uncompressed, because that is faster here and on the phone. Android then needs it aligned.
+                BytesSource source = new BytesSource(dex, name, Deflater.NO_COMPRESSION);
+                source.align(4);
+                zip.add(source);
+            }
+            for (var file : others.entrySet()) {
+                if (taken.contains(file.getKey())) throw new IOException("both the app and a library have a file " + file.getKey());
+                zip.add(new BytesSource(file.getValue().call(), file.getKey(), Deflater.BEST_SPEED));
+            }
+        }
+        Files.move(apk, r.dest, StandardCopyOption.ATOMIC_MOVE);
+
+        // Renamed first, because a worker killed halfway through would leave a group that looks complete.
+        Path old = r.work.resolve("old");
+        delete(old);
+        try (var all = Files.list(r.work)) {
+            for (Path p : all.filter(p -> !used.contains(p.getFileName().toString())).toList()) {
+                Files.move(p, old, StandardCopyOption.ATOMIC_MOVE);
+                delete(old);
+            }
+        }
+        return true;
+    }
+
+    /** What the Android tools use for the key they make on every computer. */
+    static final char[] DEBUG_PASSWORD = "android".toCharArray();
+
+    /** Makes one dex file for each class in `fresh`, with the settings of the Android Gradle plugin. */
+    static void dex(Request r, Map<String, byte[]> fresh, Map<String, String> hashes, BufferedWriter out) throws Exception {
+        Set<String> dependent = ConcurrentHashMap.newKeySet();
+        Map<String, byte[]> made = new ConcurrentHashMap<>();
+        D8Command.Builder d8 = D8Command.builder(messages(out))
+            .setMode(CompilationMode.DEBUG)
+            .setMinApiLevel(Integer.parseInt(r.setting("min")))
+            .setIntermediate(true)
+            .setIncludeClassesChecksum(true)
+            .setEnableVerboseSyntheticNames(true)
+            .addAssertionsConfiguration(AssertionsConfiguration.Builder::compileTimeEnableAllAssertions)
+            // Gradle already put these classes in the APK.
+            .setGlobalSyntheticsConsumer((data, type, handler) -> {})
+            .setEnableExperimentalMissingLibraryApiModeling(r.setting("modeling").equals("true"))
+            .setDesugarGraphConsumer(new DesugarGraphConsumer() {
+                @Override public void accept(Origin from, Origin to) { dependent.add(from.toString()); }
+                @Override public void finished() {}
+            })
+            .setProgramConsumer(new DexFilePerClassFileConsumer.ForwardingConsumer(null) {
+                @Override public void accept(String type, ByteDataView data, Set<String> types, DiagnosticsHandler handler) {
+                    made.put(hashes.get(type.substring(1, type.length() - 1) + ".class"), data.copyByteData());
+                }
+            });
+        for (var c : fresh.entrySet()) d8.addClassProgramData(c.getValue(), new PathOrigin(Path.of(c.getKey())));
+        D8.run(d8.build());
+        // Such a class would have to be redone when the other one changes. Doesn't happen from Android 7 on.
+        if (!dependent.isEmpty()) throw new IOException("the bytecode of these classes depends on other classes, which isn't supported yet: " + dependent);
+        // Only now, because the next build takes whatever is here.
+        for (var c : made.entrySet()) write(r.work.resolve(c.getKey()), c.getValue());
+    }
+
+    /** Puts the dex files of single classes together. */
+    static void merge(Request r, List<String> group, Path folder, BufferedWriter out) throws Exception {
+        Path made = Files.createDirectories(r.work.resolve("new"));
+        delete(made);
+        Files.createDirectories(made);
+        D8Command.Builder d8 = D8Command.builder(messages(out))
+            .setMode(CompilationMode.DEBUG)
+            .setMinApiLevel(Integer.parseInt(r.setting("min")))
+            .setDisableDesugaring(true)
+            .setIncludeClassesChecksum(true)
+            .setEnableVerboseSyntheticNames(true)
+            .setOutput(made, OutputMode.DexIndexed);
+        for (String hash : group) d8.addDexProgramData(Files.readAllBytes(r.work.resolve(hash)), Origin.unknown());
+        D8.run(d8.build());
+        Files.move(made, folder, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    /** The files in a folder or jar, by relative path. */
+    static Map<String, Callable<byte[]>> files(Path entry) throws IOException {
+        Map<String, Callable<byte[]>> files = new HashMap<>();
+        if (Files.isDirectory(entry)) {
+            try (var all = Files.walk(entry)) {
+                all.filter(Files::isRegularFile).forEach(p -> files.put(entry.relativize(p).toString(), () -> Files.readAllBytes(p)));
+            }
+        } else if (Files.exists(entry)) {
+            // Closed by the garbage collector.
+            ZipFile zip = new ZipFile(entry.toFile());
+            zip.stream().filter(e -> !e.isDirectory()).forEach(e -> files.put(e.getName(), () -> zip.getInputStream(e).readAllBytes()));
+        }
+        return files;
+    }
+
+    static String hash(byte[]... parts) throws GeneralSecurityException {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        for (byte[] part : parts) digest.update(part);
+        return HexFormat.of().formatHex(digest.digest(), 0, 16);
+    }
+
+    static DiagnosticsHandler messages(BufferedWriter out) {
+        return new DiagnosticsHandler() {
+            @Override public void error(Diagnostic d) { print("e: ", d); }
+            @Override public void warning(Diagnostic d) { print("w: ", d); }
+            @Override public void info(Diagnostic d) {}
+
+            void print(String kind, Diagnostic d) {
+                try {
+                    out.write(kind + d.getOrigin().part() + ": " + d.getDiagnosticMessage() + "\n");
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }
+        };
+    }
+
+    /** All or nothing, even when the worker is killed halfway. */
+    static void write(Path file, byte[] bytes) throws IOException {
+        Path part = file.resolveSibling(file.getFileName() + ".part");
+        Files.write(part, bytes);
+        Files.move(part, file, StandardCopyOption.ATOMIC_MOVE);
+    }
+
     static URL[] urls(List<File> files) throws IOException {
         URL[] urls = new URL[files.size()];
         for (int i = 0; i < urls.length; i++) urls[i] = files.get(i).toURI().toURL();
@@ -268,22 +498,6 @@ public final class Worker {
         try (var files = Files.walk(folder)) {
             for (Path p : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(p);
         }
-    }
-
-    /** A summary of one classpath entry's ABI, which tells the compiler what a changed library affects. */
-    static Path snapshot(KotlinToolchains.BuildSession session, JvmPlatformToolchain jvm, Path cache, Path entry, ClassSnapshotGranularity detail) throws Exception {
-        String stamp = Files.isDirectory(entry) ? "dir" : new TreeMap<>(Files.readAttributes(entry, "unix:ctime,ino,size")).toString();
-        byte[] key = MessageDigest.getInstance("SHA-256").digest((entry + "|" + stamp + "|" + detail).getBytes(StandardCharsets.UTF_8));
-        Path file = cache.resolve(HexFormat.of().formatHex(key, 0, 16) + ".snap");
-        // A directory's own timestamp says nothing about the classes inside it, so redo those every time.
-        if (!Files.exists(file) || Files.isDirectory(entry)) {
-            var op = jvm.classpathSnapshottingOperationBuilder(entry);
-            op.set(JvmClasspathSnapshottingOperation.GRANULARITY, detail);
-            Path temp = Files.createTempFile(cache, "new", ".tmp");
-            session.executeOperation(op.build()).saveSnapshot(temp.toFile());
-            Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        }
-        return file;
     }
 
     record ClientLogger(BufferedWriter out) implements KotlinLogger {

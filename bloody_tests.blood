@@ -10,6 +10,26 @@ test "changes: edited, added and deleted files" {
     assert c.removed == ["gone"]
 }
 
+fn affected(java: str, files: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let c = Changes { modified: [], removed: [java.clone()] }
+    let sources = [src(f, "1") for f in files]
+    c.add_users(sources)
+    c.modified
+}
+
+test "a changed Java file takes the Kotlin files along that may use it" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.kt", "val a = one.BuildConfig.DEBUG")?
+        std.sys.write_text("b.kt", "val b = 1")?
+        std.sys.write_text("alias.kt", "typealias B = one.BuildConfig")?
+        assert affected("one/BuildConfig.java", ["a.kt", "b.kt"]) == ["a.kt"]
+        assert affected("one/Other.java", ["a.kt", "b.kt"]) == ["a.kt", "b.kt"]
+        assert affected("one/BuildConfig.java", ["a.kt", "alias.kt", "b.kt"]) == ["a.kt", "alias.kt", "b.kt"]
+        assert affected("one/BuildConfig.java", ["b.kt", "unreadable.kt"]) == ["b.kt", "unreadable.kt"]
+        assert affected("one/A.kt", ["a.kt"]) == []
+    }
+}
+
 test "an interrupted edit stays changed after its old text comes back" {
     let old = state([src("a", "1"), src("b", "1")])
     let edited = state([src("a", "2"), src("b", "1")])
@@ -96,6 +116,14 @@ test "a file or folder behind a link counts as changed when its target does" {
         assert Changes.between(first, scan([s.clone()], first, false)?).modified == ["$s/A.kt", "$s/more/B.kt"]
         assert classpath_key(["$s/A.kt"])? != key
 
+        // KSP makes its folder again on every run, which must not look like a changed library.
+        let gone = classpath_key(["$shared/out"])?
+        std.sys.Fs.make_dir_all("$shared/out")?
+        let empty = classpath_key(["$shared/out"])?
+        std.sys.Fs.remove_tree("$shared/out")?
+        std.sys.Fs.make_dir_all("$shared/out")?
+        assert classpath_key(["$shared/out"])? == empty && empty != gone
+
         // The link points elsewhere, to a file of the same size and age.
         std.sys.write_text("$shared/C.kt", "LONGER")?
         let time = std.sys.FileTime.At { value: std.time.Timestamp { ns: 1 } }
@@ -106,6 +134,7 @@ test "a file or folder behind a link counts as changed when its target does" {
         assert !touched_since("$s/A.kt", before)
         std.sys.Fs.symlink("$shared/C.kt", "$s/A.kt")?
         assert touched_since("$s/A.kt", before)
+        assert touched_since(s, before)
         assert Changes.between(second, scan([s.clone()], second, false)?).modified == ["$s/A.kt"]
     }
 }
@@ -123,12 +152,12 @@ test "scan skips the files Gradle's default excludes do" {
 test "sync reads its own report, not a newer one from another build" {
     provide { std.sys.MemFs } {
         let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
-        for name in ["mine", "other"] { std.sys.Fs.make_dir_all("/p/build/reports/configuration-cache/key/$name")? }
-        std.sys.write_text("/p/build/reports/configuration-cache/key/mine/r.html", "has BLOODY_1")?
-        std.sys.write_text("/p/build/reports/configuration-cache/key/other/r.html", "has BLOODY_2")?
+        for name in ["mine", "other"] { std.sys.Fs.make_dir_all("/p/s/build/project-/reports/configuration-cache/key/$name")? }
+        std.sys.write_text("/p/s/build/project-/reports/configuration-cache/key/mine/r.html", "has BLOODY_1")?
+        std.sys.write_text("/p/s/build/project-/reports/configuration-cache/key/other/r.html", "has BLOODY_2")?
         assert take_report(at, "BLOODY_1")? == "has BLOODY_1"
         assert (try take_report(at, "BLOODY_1")).ok() is .None
-        assert std.sys.Fs.exists("/p/build/reports/configuration-cache/key/other/r.html")?
+        assert std.sys.Fs.exists("/p/s/build/project-/reports/configuration-cache/key/other/r.html")?
     }
 }
 
@@ -141,6 +170,82 @@ test "report inputs keep files, entries and variables, once each" {
     }
 }
 
+test "a base APK goes stale with the setup and with every file that went into it" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
+        for dir in ["/p/s/base", "/p/res/values"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text(inputs_path(at), "one setup")?
+        std.sys.write_text("/p/res/values/strings.xml", "one")?
+        let inputs = [Input { kind: "stamp", name: "/p/res" }, Input { kind: "stamp", name: "/p/debug/res" }]
+        assert !has_base(at)?
+        for change in ["/p/res/values/strings.xml", "/p/res/values/new.xml", "/p/debug/res", inputs_path(at)] {
+            std.sys.write_text(base_path(at, "inputs.txt"), "${setup_key(at)}\n${fingerprints(at, inputs)?}")?
+            assert has_base(at)?
+            std.sys.Fs.make_dir_all("/p/debug")?
+            std.sys.write_text(change, "something else")?
+            assert !has_base(at)?
+        }
+        std.sys.write_text(model_path(at), "lib 1.0")?
+        let old = setup_key(at)
+        std.sys.write_text(model_path(at), "lib 1.1")?
+        assert setup_key(at) != old
+    }
+}
+
+test "a file that went away while Gradle ran is noticed, one that was never there isn't" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("src")?
+        std.sys.Fs.make_dir_all("$dir/main/assets")?
+        std.sys.Clock.sleep(std.time.millis(20))
+        let before = std.sys.Clock.wall()
+        assert !touched_since("$dir/main/assets", before)
+        assert !touched_since("$dir/debug/assets", before)
+        std.sys.Fs.remove_tree("$dir/main/assets")?
+        assert touched_since("$dir/main/assets", before)
+        assert !touched_since("$dir/debug/assets", before)
+
+        let at = Paths { project: dir.clone(), variant: "debug", state: "$dir/s", home: "$dir/h", jvm: "$dir/j" }
+        for i in [Input { kind: "entry", name: "debug/flag" }, Input { kind: "dir", name: "main" }, Input { kind: "tree", name: "main" }] {
+            std.sys.Clock.sleep(std.time.millis(20))
+            let started = std.sys.Clock.wall()
+            assert !setup_touched(at, [i.clone()], started)
+            let folder = if i.kind == "entry" { "$dir/debug" } else { "$dir/main" }
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.write_text("$folder/flag", "")?
+            std.sys.Fs.remove("$folder/flag")?
+            if i.kind == "entry" { std.sys.Fs.remove_tree(folder)? }
+            assert setup_touched(at, [i.clone()], started)
+        }
+
+        // Outside the project, and behind a link that pointed elsewhere for a moment.
+        for name in ["one", "two"] {
+            std.sys.Fs.make_dir_all(tmp.join(name)?)?
+            std.sys.write_text(tmp.join("$name/f")?, name)?
+        }
+        std.sys.Fs.symlink("../one", "$dir/link")?
+        std.sys.Fs.symlink("src/link/f", tmp.join("chain")?)?
+        std.sys.Fs.symlink("../chain", "$dir/chain")?
+        std.sys.Fs.symlink("circle", "$dir/circle")?
+        let inputs = [Input { kind: "dir", name: "../one" }, Input { kind: "file", name: "chain" }, Input { kind: "file", name: "link/f" }, Input { kind: "file", name: "circle" }]
+        let exists = Input { kind: "entry", name: "../one" }
+        std.sys.Clock.sleep(std.time.millis(20))
+        let started = std.sys.Clock.wall()
+        assert !setup_touched(at, inputs, started)
+        std.sys.write_text(tmp.join("one/flag")?, "")?
+        std.sys.Fs.remove(tmp.join("one/flag")?)?
+        assert setup_touched(at, [inputs[0].clone()], started)
+        assert !setup_touched(at, [exists, inputs[1].clone(), inputs[2].clone()], started)
+        for to in ["../two", "../one"] {
+            std.sys.Fs.remove("$dir/link")?
+            std.sys.Fs.symlink(to, "$dir/link")?
+        }
+        assert setup_touched(at, [inputs[1].clone()], started)
+        assert setup_touched(at, [inputs[2].clone()], started)
+    }
+}
+
 test "a sync goes stale when a file, variable or missing file changes" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
@@ -148,12 +253,13 @@ test "a sync goes stale when a file, variable or missing file changes" {
         std.sys.write_text("/p/build.gradle.kts", "one")?
         std.sys.Env.Test.set("DSN", "secret")
         let inputs = [Input { kind: "file", name: "build.gradle.kts" }, Input { kind: "env", name: "DSN" }, Input { kind: "envs", name: "ORG_GRADLE_PROJECT_" }, Input { kind: "file", name: "local.properties" }]
-        let text = "/p\n${fingerprints(at, inputs)?}"
+        let text = "${sync_head(at)}\n${fingerprints(at, inputs)?}"
         assert !is_synced(at)?
         std.sys.write_text(inputs_path(at), text)?
         assert is_synced(at)?
         let copy = Paths { project: "/copy", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
         assert !is_synced(copy)?
+        assert !is_synced(Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/other" })?
         assert !text.contains("secret")
 
         std.sys.write_text("/p/build.gradle.kts", "two")?

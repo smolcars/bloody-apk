@@ -1,5 +1,6 @@
 // Writes what `bloody` needs to know about one Android variant to a JSON file.
 // Usage: gradlew -I export.init.gradle -Pbloody.variant=V -Pbloody.out=FILE bloodyExport
+// `-Pbloody.base=DIR bloodyBase` instead makes the variant's APK without the app's own code, which `bloody` then adds.
 import groovy.json.JsonOutput
 
 def props = gradle.startParameter.projectProperties
@@ -11,6 +12,8 @@ def variants = [:]
 if (System.getProperty('bloody.mark')) System.getenv(System.getProperty('bloody.mark'))
 
 gradle.beforeProject { p ->
+    // Build folders of our own, so that nothing here changes the project's and its other builds don't change ours.
+    if (gradle.parent == null) p.layout.buildDirectory.set(new File(props['bloody.build'], 'project' + p.path.replace(':', '-')))
     p.pluginManager.withPlugin('com.android.application') {
         def ac = p.extensions.getByName('androidComponents')
         ac.onVariants(ac.selector().all()) { v -> if (v.name == wanted) variants[p.path] = v }
@@ -25,6 +28,10 @@ gradle.projectsEvaluated {
         throw new GradleException("bloody: expected one Android app with variant '$wanted', found ${variants.keySet()}")
     }
     def root = gradle.rootProject
+    def under = { File f, parents -> parents.any { f.toPath().startsWith(it.toPath()) } }
+    def moved = root.allprojects.findAll { !under(it.layout.buildDirectory.get().asFile, [new File(props['bloody.build'])]) }
+    // Before any task runs, because those would write there.
+    if (moved) throw new GradleException("bloody: build scripts that move the build folder aren't supported yet: ${moved*.path}")
     def app = root.project(variants.keySet().first())
     def v = variants[app.path]
     def files = root.allprojects*.buildFile + root.allprojects.collect { new File(it.projectDir, 'gradle.properties') } +
@@ -38,7 +45,7 @@ gradle.projectsEvaluated {
         void visitFileTree(File folder, org.gradle.api.tasks.util.PatternSet patterns, org.gradle.api.internal.file.FileTreeInternal tree) { trees << folder }
         void visitFileTreeBackedByFile(File file, org.gradle.api.internal.file.FileTreeInternal tree, org.gradle.api.internal.file.collections.FileSystemMirroringFileTree source) {}
     }
-    ([v.compileConfiguration] + app.configurations.findAll { it.name.startsWith('ksp') }).each {
+    ([v.compileConfiguration, v.runtimeConfiguration] + app.configurations.findAll { it.name.startsWith('ksp') }).each {
         it.allDependencies.withType(FileCollectionDependency).each { it.files.visitStructure(folders) }
     }
     new File(props['bloody.out'] + '.inputs').text = (files.collect { "file\t$it" } + trees.collect { "tree\t$it" }).join('\n')
@@ -49,6 +56,10 @@ gradle.projectsEvaluated {
     def seen = [] as LinkedHashSet
     def visit
     visit = { task -> if (seen.add(task)) task.taskDependencies.getDependencies(task).each { visit(it) } }
+
+    // The files of the libraries to compile with, an empty line and those to run with. Gradle's download cache has another path
+    // for every content, so this tells two builds of a SNAPSHOT apart.
+    def jars = { [v.compileConfiguration, v.runtimeConfiguration].collect { it.incoming.artifacts.artifactFiles.files*.path.join('\n') }.join('\n\n') }
 
     app.tasks.register('bloodyExport') { t ->
         // BuildConfig and R.jar come from Gradle until bloody builds them itself.
@@ -102,7 +113,7 @@ gradle.projectsEvaluated {
 
             // Anything here could change what is compiled in a way `bloody` wouldn't notice.
             def unsupported = gradle.includedBuilds.collect { "included build '$it.name'" }
-            unsupported.addAll(v.compileConfiguration.incoming.resolutionResult.allComponents*.id
+            unsupported.addAll([v.compileConfiguration, v.runtimeConfiguration].collectMany { it.incoming.resolutionResult.allComponents*.id }.unique()
                 .findAll { it instanceof org.gradle.api.artifacts.component.ProjectComponentIdentifier && it.projectPath != app.path }
                 .collect { "library module $it.projectPath" })
             if (new File(root.projectDir, 'buildSrc').exists()) unsupported << 'buildSrc'
@@ -113,6 +124,7 @@ gradle.projectsEvaluated {
                 !sets.every { it.kotlin.includes.containsAll(kotlin) && '**/*.java' in it.java.includes }) {
                 unsupported << 'including or excluding single source files'
             }
+            def libraries = unsupported ? '' : jars()
             def originals = v.compileConfiguration.incoming.artifacts.artifactFiles.files
             def processors = ksp ? ksp.processorClasspath.files*.path : []
             def reads = (kotlinDirs + kt.libraries.files*.path + originals*.path + processors).collect { new File(it).canonicalFile.toPath() }
@@ -160,22 +172,98 @@ gradle.projectsEvaluated {
                 libraries: v.runtimeConfiguration.incoming.resolutionResult.allComponents
                     .findAll { it.id instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier }
                     .collect { it.id.displayName }.sort(),
+                jars: libraries,
                 custom_tasks: custom.collect { [path: it.path, type: it.class.name - '_Decorated'] },
                 unfinished: unfinished,
                 unsupported: unsupported,
                 java_home: System.getProperty('java.home'),
+                android_tools: ['tools.r8.D8', 'zipflinger.ZipArchive', 'signflinger.SignedApk', 'apksig.ApkSigner']
+                    .collect { v.class.classLoader.loadClass("com.android.$it").protectionDomain.codeSource.location.toURI().path }.unique(),
+                adb: app.extensions.getByName('androidComponents').sdkComponents.adb.get().asFile.path,
                 build_tools: app.configurations.getByName('kotlinBuildToolsApiClasspath').files*.path,
                 kotlin_args: args,
                 classpath: kt.libraries.files*.path.collect(ours),
                 ksp: kspLines,
                 // Gradle never changes what is in its download cache.
                 // shortcut: newer versions of SNAPSHOT or `1.+` libraries only arrive with the next sync, sync daily if that matters.
-                local_libraries: originals.findAll { !it.path.startsWith(new File(gradle.gradleUserHomeDir, 'caches/modules-2').path) }*.path,
+                local_libraries: libraries.readLines().unique().findAll { it && !it.startsWith(new File(gradle.gradleUserHomeDir, 'caches/modules-2').path) },
                 // Only for checking bloody's own source scan against Gradle's.
                 kotlin_sources: ownSources.sort(),
                 gradle_classes: kt.destinationDirectory.get().asFile.path,
             ]
             new File(props['bloody.out']).text = JsonOutput.prettyPrint(JsonOutput.toJson(model))
+        }
+    }
+
+    if (!props['bloody.base']) return
+    def base = new File(props['bloody.base'])
+    def dexBuilder = app.tasks.named("dexBuilder$cap")
+    def mergeProjectDex = app.tasks.named("mergeProjectDex$cap")
+    def pkg = app.tasks.named("package$cap")
+    def gradleCode = { [ktProvider, kspProvider].findAll().collectMany { it.get().outputs.files.files } }
+    // Whatever these made earlier stays where it is, so it is also left out below.
+    [ktProvider, kspProvider, dexBuilder, mergeProjectDex].findAll().each { p -> p.configure { it.enabled = false } }
+    app.tasks.named("process${cap}JavaRes").configure { it.eachFile { f -> if (under(f.file, gradleCode())) f.exclude() } }
+    pkg.configure {
+        def all = app.files(it.dexFolders.from.toArray())
+        it.dexFolders.setFrom(all.filter { f -> !under(f, mergeProjectDex.get().outputs.files.files) })
+    }
+
+    app.tasks.register('bloodyBase') { t ->
+        t.dependsOn(pkg)
+        t.dependsOn { visit(app.tasks.named("assemble$cap").get()); [] }
+        t.doLast {
+            def lines = []
+            def unsupported = []
+            def dex = dexBuilder.get()
+            def params = dex.dexParams
+            def kotlinOut = ktProvider.get().destinationDirectory.get().asFile
+            def classes = dex.projectClasses.files
+            if (!(kotlinOut in classes)) unsupported << 'a plugin that changes compiled classes'
+            if (params.minSdkVersion.get() < 24) unsupported << 'Android versions before 7 (minSdk below 24)'
+            if (!params.desugarLibConfigFiles.files.empty) unsupported << 'core library desugaring'
+            if (!params.useNoOpGlobalSyntheticsConsumer.get()) unsupported << 'turning off the global synthetics of the Android plugin'
+            def key = v.signingConfig
+            def schemes = new groovy.json.JsonSlurper().parse(pkg.get().signingConfigVersions.singleFile)
+            // Only the well-known debug password, because `bloody` must never store a real one.
+            if (key.storePassword.orNull != 'android' || key.keyPassword.orNull != 'android') unsupported << 'signing with anything but a debug key'
+            if (schemes.enableV1Signing || schemes.enableV4Signing || !schemes.enableV2Signing) unsupported << 'signing with v1 or v4'
+            def apks = pkg.get().outputDirectory.get().asFile.listFiles().findAll { it.name.endsWith('.apk') }
+            if (apks.size() != 1) unsupported << 'more than one APK for a variant'
+
+            // The rest of the app's own classes, such as `R` and `BuildConfig`. Copied, because Gradle may write new ones at any time.
+            new File(base, 'classes').deleteDir()
+            def rest = classes.findAll { it.exists() && !under(it, gradleCode()) }
+            rest.eachWithIndex { f, i ->
+                def copy = new File(base, "classes/$i" + (f.directory ? '' : '.jar'))
+                app.copy { from(f); into(f.directory ? copy : copy.parentFile); if (!f.directory) rename { copy.name } }
+                lines << "set\tclasses=$copy"
+            }
+            lines << "set\tbase=$base/app.apk"
+            app.copy { from(apks[0]); into(base); rename { 'app.apk' } }
+            lines << "set\tmin=${params.minSdkVersion.get()}"
+            lines << "set\tmodeling=${params.enableApiModeling.get()}"
+            def res = app.tasks.named("merge${cap}JavaResource").get()
+            res.excludes.get().each { lines << "set\texclude=$it" }
+            lines << "set\tkeystore=${key.storeFile.orNull}"
+            lines << "set\talias=${key.keyAlias.orNull}"
+            lines << "set\tv3=${schemes.enableV3Signing}"
+
+            // Everything the tasks above read that no other task made. Library downloads never change.
+            def found = [] as TreeSet
+            def everything = new org.gradle.api.internal.file.FileCollectionStructureVisitor() {
+                void visitCollection(org.gradle.api.internal.file.FileCollectionInternal.Source source, Iterable<File> contents) { found.addAll(contents as List) }
+                void visitFileTree(File folder, org.gradle.api.tasks.util.PatternSet patterns, org.gradle.api.internal.file.FileTreeInternal tree) { found << folder }
+                void visitFileTreeBackedByFile(File file, org.gradle.api.internal.file.FileTreeInternal tree, org.gradle.api.internal.file.collections.FileSystemMirroringFileTree source) { found << file }
+            }
+            def code = [ktProvider, kspProvider, dexBuilder, mergeProjectDex, app.tasks.named("compile${cap}JavaWithJavac")]
+            (seen - code.findAll()*.get()).each { it.inputs.files.visitStructure(everything) }
+            app.android.sourceSets.findAll { !(it.name =~ /^(androidTest|test)/) }.each { s -> found.addAll(s.res.srcDirs + s.assets.srcDirs + s.jniLibs.srcDirs + s.resources.srcDirs + s.manifest.srcFile) }
+            def made = seen.collectMany { it.outputs.files.files } + new File(gradle.gradleUserHomeDir, 'caches')
+            new File(base, 'inputs').text = found.findAll { !under(it, made) }.join('\n')
+            new File(base, 'jars').text = jars()
+            new File(base, 'unsupported').text = unsupported.join('; ')
+            new File(base, 'setup').text = lines.collect { it + '\n' }.join('')
         }
     }
 }

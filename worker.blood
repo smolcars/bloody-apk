@@ -2,7 +2,7 @@ namespace bloody
 
 const START_LIMIT_MS: u64 = 30_000
 
-/// The JVM that keeps one Kotlin version's compiler warm. Any project with the same `key` shares it.
+/// The JVM that keeps one version of the Kotlin compiler and the Android tools warm. Any project with the same `key` shares it.
 pub struct Worker {
     pub key: str
     java: str
@@ -16,20 +16,20 @@ fn Worker.of(at: Paths, model: Model) -> Worker needs { std.sys.Fs } fails { std
     let code = hex(std.hash.blake3(std.sys.Fs.read(source)?))
     let java = std.path.join(model.java_home, "bin/java")
     let all = std.text.join(model.build_tools, ":")
-    let digest = std.hash.blake3(std.bytes.of_str("$code\n$java\n$all"))
+    let android = std.text.join(model.android_tools, ":")
+    let digest = std.hash.blake3(std.bytes.of_str("$code\n$java\n$all\n$android"))
     // Half a digest: macOS limits a socket's path to 104 bytes.
     let key = hex(digest[..8])
     let socket = std.path.join(at.home, "$key.sock")
-    // The worker itself only sees the API; it loads the compiler in a class loader of its own.
+    // Of Kotlin, the worker itself only sees the API; it loads the compiler in a class loader of its own.
     let api = [j.clone() for j in model.build_tools if j.contains("/kotlin-build-tools-api-") || j.contains("/kotlin-stdlib-")]
     let args: Vec<str> = [
         "-Xmx3g",
         "-Dkotlin.environment.keepalive=true",
         "-cp",
-        std.text.join(api, ":"),
+        "${std.text.join(api, ":")}:$android",
         source,
         socket.clone(),
-        std.path.join(at.home, "$key.snapshots"),
         all,
     ]
     Worker { key, java, args, socket, log: std.path.join(at.home, "$key.log") }

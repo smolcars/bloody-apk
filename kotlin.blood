@@ -60,6 +60,28 @@ fn Changes.between(old: [Source], now: [Source]) -> Changes {
     Changes { modified, removed }
 }
 
+/// Adds the Kotlin files that a changed Java file can affect, because Kotlin doesn't notice every use of something that is gone.
+/// `BuildConfig` has nothing but constants, so code has to name it or an alias of it. Any other class can be used without either.
+fn Changes.add_users(mut c: Changes, sources: [Source]) needs { std.sys.Fs } {
+    let java = [p.clone() for p in c.modified if p.ends_with(".java")]
+    for p in c.removed { if p.ends_with(".java") { java.push(p.clone()) } }
+    if java.len() == 0 { return }
+    let all = java.any { p => !p.ends_with("/BuildConfig.java") }
+    let kotlin = [s.path.clone() for s in sources if !s.path.ends_with(".java")]
+    let users: Vec<str> = []
+    for p in kotlin {
+        // Nobody knows what is in a file that can't be read.
+        let .Some(bytes) = (try std.sys.Fs.read(p)).ok() else { all = true; continue }
+        let text = std.text.from_utf8_lossy(bytes)
+        if !text.contains("BuildConfig") { continue }
+        if text.contains("typealias") { all = true }
+        users.push(p.clone())
+    }
+    for p in if all { kotlin } else { users } {
+        if !c.modified.contains(p) { c.modified.push(p.clone()) }
+    }
+}
+
 /// What to remember while a compile runs. If it fails or is interrupted, the files it touched stay
 /// marked as changed even when their old text comes back, because the classes may be from either.
 fn State.pending(old: State, now: State, changes: Changes) -> State {
@@ -156,6 +178,9 @@ fn classpath_key(entries: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoE
             if !is_there(path) { continue }
             if target_stat(path)?.kind is .Dir {
                 for e in std.sys.Fs.list(path)? { todo.push(std.path.join(path, e.name)) }
+                // Its own time also changes when the same files are put back.
+                text.push("$path/\n")
+                continue
             }
             text.push("$path ${file_stamp(path)?}\n")
         }
@@ -190,6 +215,7 @@ fn Step.run(s: Step, at: Paths, worker: Worker) -> Outcome needs { std.sys.Fs, s
     let old = if std.sys.Fs.exists(s.out)? { State.parse(std.sys.Fs.read_text(state_path) ?? "") } else { State.empty() }
     let now = State { args: s.args.clone(), classpath: s.classpath.clone(), sources: scan(s.dirs, old.sources, s.shapes)? }
     let changes = Changes.between(old.sources, now.sources)
+    changes.add_users(now.sources)
     let full = old.args != now.args
     if !full && old.classpath == now.classpath && changes.modified.len() == 0 && changes.removed.len() == 0 { return .Unchanged }
 
@@ -240,7 +266,12 @@ fn kotlin_step(at: Paths, model: Model, worker: Worker) -> Step needs { std.sys.
     let present = [p.clone() for p in model.classpath if is_there(p)]
     lines.push("arg\t-classpath")
     lines.push("arg\t${std.text.join(present, ":")}")
-    for p in present { lines.push("${if p.starts_with(at.project) { "own" } else { "lib" }}\t$p") }
+    // Kotlin misses code that only calls a class by its full name, without an import, when a library changes or drops that class.
+    // Gradle has the same gap. So the compiler only gets to compare the app's own `R`.
+    // shortcut: any other change to the classpath recompiles everything, compare the libraries' classes here if that gets slow.
+    let own = [p.clone() for p in present if p.starts_with("${at.state}/build/")]
+    let libraries = [p.clone() for p in present if !own.contains(p)]
+    for p in own { lines.push("own\t$p") }
     let dirs = model.kotlin_dirs.clone()
     if model.ksp.len() > 0 {
         dirs.push(std.path.join(ksp_out(at), "kotlin"))
@@ -249,31 +280,42 @@ fn kotlin_step(at: Paths, model: Model, worker: Worker) -> Step needs { std.sys.
     Step {
         name: "kotlin"
         out: std.path.join(at.state, "kotlin/classes")
-        args: hash_of("${at.project}\n${worker.key}\n${std.text.join(model.kotlin_args, "\n")}")
-        classpath: classpath_key(model.classpath)?
+        args: hash_of("${at.project}\n${worker.key}\n${classpath_key(libraries)?}\n${std.text.join(model.kotlin_args, "\n")}")
+        classpath: classpath_key(own)?
         lines
         dirs
         shapes: false
     }
 }
 
-/// Generates and compiles what changed since the last call. False when the code has errors.
-fn build(at: Paths) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
+/// Generates and compiles what changed since the last call, and with `apk` makes that too. False when the code has errors.
+fn build(at: Paths, apk: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
     let worked = false
     // Until nothing is left to do, because files and the setup can change while this runs.
     while true {
         if !is_synced(at)? { sync(at)? }
+        // `R` comes with it.
+        if !has_base(at)? { make_base(at)? }
         let model = read_model(at)?
         let worker = Worker.of(at, model)?
         let ksp = if model.ksp.len() > 0 { ksp_step(at, model, worker)?.run(at, worker)? } else { Outcome.Unchanged }
         if ksp is .Failed { return false }
         let kotlin = kotlin_step(at, model, worker)?.run(at, worker)?
         if kotlin is .Failed { return false }
-        if ksp is .Unchanged && kotlin is .Unchanged { break }
+        if ksp is .Unchanged && kotlin is .Unchanged {
+            // Resources edited just now may belong with the code that was just compiled.
+            if !(is_synced(at)? && has_base(at)?) { continue }
+            if apk && !pack(at, model, worker)? { return false }
+            break
+        }
         worked = true
     }
-    if !worked { std.sys.Stdio.eprintln("kotlin: up to date (${since(start)} ms)") }
+    if apk {
+        std.sys.Stdio.eprintln("${apk_path(at)} (${since(start)} ms)")
+    } else if !worked {
+        std.sys.Stdio.eprintln("kotlin: up to date (${since(start)} ms)")
+    }
     true
 }
 

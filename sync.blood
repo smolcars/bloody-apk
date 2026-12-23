@@ -7,7 +7,10 @@ pub struct Model {
     pub modules: Vec<str>
     pub application_id: str
     pub version_name: str
+    pub debuggable: bool
     pub libraries: Vec<str>
+    /// The files of all libraries, as they are downloaded. Only for comparing with another run.
+    pub jars: str
     pub custom_tasks: Vec<CustomTask>
     /// Kinds of source folder where a task that hasn't run makes at least one.
     pub unfinished: Vec<str>
@@ -15,6 +18,9 @@ pub struct Model {
     pub unsupported: Vec<str>
     pub java_home: str
     pub build_tools: Vec<str>
+    /// The jars with the Android plugin's code for dex files, APKs and signing.
+    pub android_tools: Vec<str>
+    pub adb: str
     pub kotlin_args: Vec<str>
     /// The part of a request to the worker that describes this project's KSP setup. Empty without KSP.
     pub ksp: Vec<str>
@@ -72,12 +78,11 @@ fn sync(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
     let known = read_inputs(at)?.all { i => inputs.contains(i) }
     let same = known && fingerprints(at, inputs)? == setup
     inputs.append_move(libraries)
-    let touched = inputs.any { i => (i.kind == "file" || i.kind == "stamp") && touched_since(input_file(at, i), began) }
     let gone = model.local_libraries.any { l => !is_there(l) }
-    if touched || gone || !same {
+    if setup_touched(at, inputs, began) || gone || !same {
         fail Failed { message: "the project's setup changed while Gradle was reading it; run it again" }
     }
-    std.sys.Fs.write_atomic(inputs_path(at), std.bytes.of_str("${at.project}\n$setup$stamps"))?
+    std.sys.Fs.write_atomic(inputs_path(at), std.bytes.of_str("${sync_head(at)}\n$setup$stamps"))?
 
     std.sys.Stdio.eprintln("sync: ${model.application_id} ${model.version_name}, ${model.libraries.len()} libraries, ${scanned.len()} source files, ${inputs.len()} inputs tracked (${since(start)} ms)")
     for u in model.unfinished { std.sys.Stdio.eprintln("sync: a custom task generates some of the $u, so that list is incomplete") }
@@ -107,31 +112,82 @@ fn fingerprints(at: Paths, inputs: [Input]) -> str needs { std.sys.Fs, std.sys.E
     move out
 }
 
-/// Whether the file, or the link that leads to it, was written or replaced.
-fn touched_since(path: str, time: std.time.Timestamp) -> bool needs { std.sys.Fs } {
-    for found in [(try std.sys.Fs.stat(path)).ok(), (try target_stat(path)).ok()] {
-        if found is .Some(st) && st.changed.ns >= time.ns { return true }
+/// Whether one of these was written, replaced or removed, even if everything looks the way it did before.
+fn setup_touched(at: Paths, inputs: [Input], time: std.time.Timestamp) -> bool needs { std.sys.Fs } {
+    inputs.any { i =>
+        let path = input_file(at, i)
+        let found = (try target_stat(path)).ok()
+        let deep = i.kind == "tree" || i.kind == "stamp"
+        // For anything else Gradle only asked whether it exists or for the names in it. Files that were there for a moment show in their folder.
+        // shortcut: outside the project only in folders that Gradle listed, because other programs change the home folder and Gradle's own all
+        // the time. Track more there if a setup ever depends on a file that comes and goes.
+        let vague = found is .None || (found is .Some(st) && st.kind is .Dir && !deep)
+        let ours = i.kind == "dir" || path == at.project || path.starts_with("${at.project}/")
+        !i.kind.starts_with("env") && (ours || !vague) && touched_since(path, time, deep)
+    }
+}
+
+/// Whether a link on the way to `path` was made or replaced, or one on the way to where such a link leads.
+fn relinked_since(path: str, time: std.time.Timestamp) -> bool needs { std.sys.Fs } {
+    let way = path.clone()
+    while way != "/" {
+        let folder = std.path.parent(way) ?? "/"
+        if (try std.sys.Fs.read_link(way)).ok() is .Some(target) {
+            if (try std.sys.Fs.stat(way)).ok() is .Some(st) { if st.changed.ns >= time.ns { return true } }
+            // Links in a circle lead nowhere.
+            if is_there(way) && relinked_since(std.path.join(folder, target), time) { return true }
+        }
+        way = folder
     }
     false
 }
 
-/// Whether every input still looks the way it did at the last sync.
-fn is_synced(at: Paths) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let lines = (std.sys.Fs.read_text(inputs_path(at)) ?? "").lines()
-    // A copied project brings this file along, with paths into the original.
-    if lines.len() == 0 || lines[0] != at.project { return false }
-    for line in lines[1..] {
-        let parts = line.split("\t")
-        if parts.len() != 3 { return false }
-        if fingerprint(at, Input { kind: parts[0].clone(), name: parts[1].clone() })? != parts[2] { return false }
+/// Whether the file or folder, a link that leads there or with `deep` anything in the folder was written, replaced or removed.
+fn touched_since(path: str, time: std.time.Timestamp, deep: bool = true) -> bool needs { std.sys.Fs } {
+    if relinked_since(path, time) { return true }
+    let above = path.clone()
+    while (try target_stat(above)).ok() is .None { above = std.path.parent(above) ?? "/" }
+    // What was removed shows in the folder it was in.
+    if above != path && (try target_stat(above)).ok() is .Some(st) && st.changed.ns >= time.ns { return true }
+    let todo: Vec<str> = [path.clone()]
+    while (try todo.pop()).ok() is .Some(each) {
+        let target = (try target_stat(each)).ok()
+        for found in [(try std.sys.Fs.stat(each)).ok(), target] {
+            if found is .Some(st) && st.changed.ns >= time.ns { return true }
+        }
+        if deep && target is .Some(st) && st.kind is .Dir {
+            for e in std.sys.Fs.list(each) ?? [] { todo.push(std.path.join(each, e.name)) }
+        }
     }
-    true
+    false
 }
 
+/// Whose sync it is. A copied project brings its files along, with paths into the original, and so may another copy of bloody.
+fn sync_head(at: Paths) -> str { "${at.project} ${at.jvm}" }
+
+/// Whether every input still looks the way it did at the last sync.
+fn is_synced(at: Paths) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    unchanged(at, inputs_path(at), sync_head(at))?
+}
+
+/// Whether the inputs saved in `list` still look the same, if it starts with `head`.
+fn unchanged(at: Paths, list: str, head: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text(list) ?? ""
+    text.starts_with("$head\n") && text == "$head\n${fingerprints(at, saved_inputs(text))?}"
+}
+
+/// The inputs in such a list.
+fn saved_inputs(text: str) -> Vec<Input> {
+    let parts = [l.split("\t") for l in text.lines()]
+    [Input { kind: p[0].clone(), name: p[1].clone() } for p in parts if p.len() == 3]
+}
+
+/// Runs Gradle with a build folder and a history of its own. With a shared history, this and the project's own builds would
+/// delete each other's files.
 fn gradle(at: Paths, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, Failed } {
     let cmd = std.sys.command(std.path.join(at.project, "gradlew"))
     cmd.cwd = at.project.clone()
-    cmd.args = ["-I", std.path.join(at.jvm, "export.init.gradle"), "-Pbloody.variant=${at.variant}", "-Pbloody.out=${model_path(at)}", "-Pbloody.ksp=${ksp_out(at)}", "--console=plain", "--quiet"]
+    cmd.args = ["-I", std.path.join(at.jvm, "export.init.gradle"), "-Pbloody.variant=${at.variant}", "-Pbloody.out=${model_path(at)}", "-Pbloody.ksp=${ksp_out(at)}", "-Pbloody.build=${std.path.join(at.state, "build")}", "--project-cache-dir", std.path.join(at.state, "gradle"), "--console=plain", "--quiet"]
     cmd.args.append_move(args.clone())
     let _ = std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { output } => fail Failed { message: "Gradle failed\n${output.stdout}${output.stderr}" }
@@ -198,8 +254,7 @@ fn fingerprint(at: Paths, i: Input) -> str needs { std.sys.Fs, std.sys.Env } fai
 
 /// The configuration cache report that mentions `mark`. Removes it, because `mark` makes each one a new file.
 fn take_report(at: Paths, mark: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
-    // shortcut: assumes the root build folder is `build`, read it from the model when a project moves it.
-    let dirs: Vec<str> = [std.path.join(at.project, "build/reports/configuration-cache")]
+    let dirs: Vec<str> = [std.path.join(at.state, "build/project-/reports/configuration-cache")]
     while (try dirs.pop()).ok() is .Some(dir) {
         for e in std.sys.Fs.list(dir) ?? [] {
             let path = std.path.join(dir, e.name)

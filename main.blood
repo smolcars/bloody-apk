@@ -3,6 +3,8 @@ namespace bloody
 const USAGE: str = """
     usage: bloody sync PROJECT VARIANT     read the project's setup from Gradle
            bloody kotlin PROJECT VARIANT   compile its Kotlin, only what changed
+           bloody build PROJECT VARIANT    make its APK
+           bloody run PROJECT VARIANT      make its APK, install it on the connected device and open it
     """
 
 /// Something the user has to fix, already worded for them.
@@ -15,7 +17,7 @@ pub struct Paths {
     pub project: str
     pub variant: str
     pub state: str
-    /// Shared by all projects: worker sockets, logs and library snapshots.
+    /// Shared by all projects: worker sockets and logs.
     pub home: str
     /// The `jvm` folder next to the binary.
     pub jvm: str
@@ -35,7 +37,8 @@ fn paths(project: str, variant: str) -> Paths needs { std.sys.Env, std.sys.Proce
 }
 
 fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
-    if args.len() != 3 || !(args[0] == "sync" || args[0] == "kotlin") {
+    let commands: Vec<str> = ["sync", "kotlin", "build", "run"]
+    if args.len() != 3 || !commands.contains(args[0]) {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
@@ -44,8 +47,12 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, s
     std.sys.Fs.with_lock(std.path.join(at.state, "lock"), .Exclusive) {
         if args[0] == "sync" {
             sync(at)?
-            0
-        } else if build(at)? { 0 } else { 1 }
+        } else if !build(at, args[0] != "kotlin")? {
+            return 1
+        } else if args[0] == "run" {
+            launch(at, read_model(at)?)?
+        }
+        0
     }?
 }
 
