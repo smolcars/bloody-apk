@@ -5,8 +5,8 @@
 **Build Android apps fast, without changing your project.**
 
 > [!WARNING]
-> **This is an early experiment, and it can't make an APK yet.** Today it only compiles an app's Kotlin. Keep building
-> your app with Gradle.
+> **This is an early experiment, and it can't make an APK yet.** Today it only runs KSP and compiles an app's
+> Kotlin. Keep building your app with Gradle.
 
 ## What it is
 
@@ -22,8 +22,8 @@ and tells you why, so you never get a wrong build.
 | Step | |
 |---|---|
 | Read the project's setup from Gradle | ✅ Works |
+| Generate code with KSP | ✅ Works |
 | Compile Kotlin, only what changed | ✅ Works |
-| Generate code with KSP | 🚧 In review |
 | Resources, manifest and Java | Not started |
 | Make, sign and install the APK | Not started |
 | Apps with more than one module | Not started |
@@ -34,16 +34,17 @@ Gradle Plugin 9.4 and Kotlin 2.4. Linux is untested, and Windows isn't supported
 
 ## Speed
 
-The Kotlin step of noah (446 files) on an M4 Mac, with both tools warmed up:
+KSP and Kotlin for noah (446 files) on an M4 Mac, with both tools warmed up:
 
 | | bloody | Gradle |
 |---|---|---|
-| Nothing changed | 7 ms | 450 ms |
-| One line changed | 0.3 s | 0.76 s |
-| Everything | 16 s | 17 s |
+| Nothing changed | 7 ms | 470 ms |
+| One line changed inside a function | 0.26 s | 1.5 s |
+| One line changed that KSP has to look at | 0.84 s | 1.4 s |
+| Everything | 17 s | 18 s |
 
-Both run the same Kotlin compiler, so the more there is to compile, the smaller the difference. The compiled classes are
-the same, byte for byte.
+Both run the same KSP and the same Kotlin compiler, so the more there is to do, the smaller the difference. The results
+are the same, byte for byte.
 
 ## Try it
 
@@ -65,8 +66,9 @@ bloody keeps its files in your project's `.gradle/bloody` folder and in `~/.bloo
 
 - `sync.blood` asks Gradle for the setup, using `jvm/export.init.gradle`, and remembers everything that setup depends on.
 - `kotlin.blood` works out which source files changed.
-- `worker.blood` hands them to `jvm/Worker.java`, which keeps the Kotlin compiler loaded between builds. It quits after an
-  hour without work.
+- `shape.blood` ignores edits inside functions when it decides whether KSP has to run, because KSP can't see those.
+- `worker.blood` hands the work to `jvm/Worker.java`, which keeps KSP and the Kotlin compiler loaded between builds. It
+  quits after an hour without work.
 
 ## License
 
