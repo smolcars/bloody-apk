@@ -50,8 +50,8 @@ fn make_base(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
         fail Failed { message: "Gradle picked another version of a library than at the last sync; run it again" }
     }
 
-    let inputs = stamps_in(at, "inputs")?
-    let folders = stamps_in(at, "folders")?
+    let inputs = inputs_in(at, "inputs")?
+    let folders = inputs_in(at, "folders")?
     let stamps = fingerprints(at, inputs)?
     let resources = fingerprints(at, folders)?
     if setup_touched(at, saved_inputs(read_own(inputs_path(at))?), began) || !is_synced(at)? {
@@ -77,9 +77,10 @@ fn make_base(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
     std.sys.Fs.write_atomic(list, std.bytes.of_str(base))?
 }
 
-/// The files and folders in a list that `make_base` left.
-fn stamps_in(at: Paths, name: str) -> Vec<Input> needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
-    [Input { kind: "stamp", name: l.clone() } for l in read_own(base_path(at, name))?.lines()]
+/// The files and folders in a list that Gradle left.
+fn inputs_in(at: Paths, name: str) -> Vec<Input> needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    let parts = [l.split("\t") for l in read_own(base_path(at, name))?.lines()]
+    [Input { kind: p[0].clone(), name: p[1].clone() } for p in parts]
 }
 
 /// Whether the resources are the ones that are in the project now. When Gradle has to make them, `has_base` already tells.
@@ -94,7 +95,7 @@ fn make_resources(at: Paths, worker: Worker, base: str, check: bool) -> bool nee
     let start = std.sys.Clock.now()
     let list = res_path(at, "inputs.txt")
     std.sys.Fs.remove(list) ?? ()
-    let folders = stamps_in(at, "folders")?
+    let folders = inputs_in(at, "folders")?
     let began = std.sys.Clock.wall()
     let stamps = fingerprints(at, folders)?
     let request = std.bytes.Bytes.new()

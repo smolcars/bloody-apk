@@ -117,10 +117,11 @@ gradle.projectsEvaluated {
         list
     }
 
+    // Gradle only tells the compile's arguments and sources once KSP is done. Its result isn't needed, so KSP has nothing to do then.
+    if (!props['bloody.base']) kspProvider?.configure { it.actions = [] }
+
     app.tasks.register('bloodyExport') { t ->
         // BuildConfig and R.jar come from Gradle until bloody builds them itself.
-        // shortcut: runs KSP too, only because Gradle won't tell the compile's arguments and sources before that. Read them
-        // from the Kotlin plugin's parts if syncs get slow.
         t.dependsOn {
             // Has to happen before any task runs: Gradle hangs when a running task looks into the tasks of another module.
             visit(app.tasks.named("assemble$cap").get())
@@ -435,11 +436,14 @@ gradle.projectsEvaluated {
             def code = (makeCode + dexBuilder + mergeProjectDex)*.get()
             def slow = []
             def found = hiltReads.collect { new File(it) } as TreeSet
-            // The navigation task claims whole folders, but only looks at the graphs in them, which are added below.
-            (seen - code - readers - named(["process${cap}NavigationResources"])*.get()).findAll { it.project == app }.each { task ->
+            // These claim whole folders of resources. But the first only looks at the navigation graphs, and the other makes the list of
+            // languages from the names in those folders and this one file. That is added below.
+            def languages = named(["extract${cap}SupportedLocales"])
+            (seen - code - readers - (named(["process${cap}NavigationResources"]) + languages)*.get()).findAll { it.project == app }.each { task ->
                 def input = reads(task)
                 found.addAll(input)
-                if (!(task in makers) && task != pkg.get() && input.any { under(it, parts) }) slow << "$task.path"
+                // View binding only looks at layouts, which Gradle keeps making.
+                if (!(task in makers) && task != pkg.get() && !(task.name == "dataBindingGenBaseClasses$cap" && !task.project.android.buildFeatures.dataBinding) && input.any { under(it, parts) }) slow << "$task.path"
             }
             // What the other modules are made from. `seen` misses the tasks whose files are converted on their way here.
             def states = gradle.services.get(org.gradle.api.internal.project.ProjectStateRegistry)
@@ -462,7 +466,7 @@ gradle.projectsEvaluated {
                 def merge = app.tasks.named("merge${cap}Resources").get()
                 def l = link.get()
                 // shortcut: these leave every edit to a resource to Gradle, support the ones that real projects turn out to need.
-                if (merge.dataBindingEnabled.get() || merge.viewBindingEnabled.get()) slow << 'view or data binding'
+                if (merge.dataBindingEnabled.get()) slow << 'data binding'
                 if (merge.aaptEnv.present) slow << 'ANDROID_AAPT_IGNORE'
                 if (app.providers.gradleProperty('android.precompileDependenciesResources').orNull?.equalsIgnoreCase('false')) slow << 'android.precompileDependenciesResources=false'
                 if (!merge.resourcesComputer.validateEnabled.get()) slow << 'turning off the checks of resources'
@@ -497,8 +501,13 @@ gradle.projectsEvaluated {
             if (slow) found.addAll(readers.collectMany { reads(it) })
 
             def made = seen.collectMany { it.outputs.files.files } + [new File(gradle.gradleUserHomeDir, 'caches'), new File(props['bloody.build'])]
-            new File(base, 'inputs').text = found.findAll { !under(it, made) }.join('\n')
-            new File(base, 'folders').text = resFolders.findAll { !under(it, made) }.join('\n')
+            resFolders.removeAll { under(it, made) }
+            def glances = resFolders.collectMany {
+                (app.tasks.named("merge${cap}Resources").get().viewBindingEnabled.get() ? ["layouts\t$it"] : []) +
+                    (languages ? ["dir\t$it", "stamp\t$it/resources.properties"] : [])
+            }
+            new File(base, 'inputs').text = (found.findAll { !under(it, made) }.collect { "stamp\t$it" } + glances).join('\n')
+            new File(base, 'folders').text = resFolders.collect { "stamp\t$it" }.join('\n')
             new File(base, 'resources').text = slow ? '' : recipe.collect { "set\t$it\n" }.join('')
             new File(base, 'slow').text = slow.join('; ')
             new File(base, 'jars').text = jars()

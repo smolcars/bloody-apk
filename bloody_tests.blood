@@ -392,11 +392,11 @@ test "resources go stale with their folders and with the base, unless Gradle mak
         let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
         for dir in ["/p/s/base", "/p/s/res", "/p/res/values"] { std.sys.Fs.make_dir_all(dir)? }
         std.sys.write_text("/p/res/values/s.xml", "one")?
-        std.sys.write_text(base_path(at, "folders"), "/p/res")?
+        std.sys.write_text(base_path(at, "folders"), "stamp\t/p/res")?
         std.sys.write_text(base_path(at, "inputs.txt"), "base")?
         std.sys.write_text(base_path(at, "resources"), "set\tlink=-I\n")?
         assert !has_resources(at)?
-        let list = "${hash_of("base")}\n${fingerprints(at, stamps_in(at, "folders")?)?}"
+        let list = "${hash_of("base")}\n${fingerprints(at, inputs_in(at, "folders")?)?}"
         std.sys.write_text(res_path(at, "inputs.txt"), list)?
         assert has_resources(at)?
         std.sys.write_text("/p/res/values/new.xml", "two")?

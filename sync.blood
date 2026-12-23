@@ -222,7 +222,8 @@ fn capitalize(s: str) -> str {
 }
 
 /// One thing the setup depends on: a `file`'s contents, the `stamp` of a library or folder of classes, the `content` of a file or
-/// everything in a folder, a folder with build `logic`, what kind of `entry` is there, the names in a `dir` or in a whole `tree`, an `env` variable, or all `envs` that start with `name`.
+/// everything in a folder, a folder with build `logic`, what kind of `entry` is there, the `layouts` in a folder of resources, the
+/// names in a `dir` or in a whole `tree`, an `env` variable, or all `envs` that start with `name`.
 @derive(Eq, Show)
 pub struct Input {
     pub kind: str
@@ -255,6 +256,10 @@ fn fingerprint(at: Paths, i: Input) -> str needs { std.sys.Fs, std.sys.Env } fai
     if i.kind == "stamp" { return classpath_key([path])? }
     if i.kind == "logic" { return classpath_key([path], true)? }
     if i.kind == "content" { return content_key([path])? }
+    if i.kind == "layouts" {
+        let folders = [std.path.join(path, e.name) for e in std.sys.Fs.list(path)? if e.name.starts_with("layout")]
+        return classpath_key(folders)?
+    }
     if (i.kind == "file") == (st.kind is .Dir) { return "replaced" }
     if i.kind == "file" { return hex(std.hash.blake3(std.sys.Fs.read(path)?)) }
     let names: Vec<str> = []
