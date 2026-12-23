@@ -1,0 +1,83 @@
+namespace bloody
+
+const START_LIMIT_MS: u64 = 30_000
+
+/// The JVM that keeps one Kotlin version's compiler warm. Any project with the same `key` shares it.
+pub struct Worker {
+    pub key: str
+    java: str
+    args: Vec<str>
+    socket: str
+    log: str
+}
+
+fn Worker.of(at: Paths, model: Model) -> Worker needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.path.join(at.jvm, "Worker.java")
+    let code = hex(std.hash.blake3(std.sys.Fs.read(source)?))
+    let java = std.path.join(model.java_home, "bin/java")
+    let all = std.text.join(model.build_tools, ":")
+    let digest = std.hash.blake3(std.bytes.of_str("$code\n$java\n$all"))
+    // Half a digest: macOS limits a socket's path to 104 bytes.
+    let key = hex(digest[..8])
+    let socket = std.path.join(at.home, "$key.sock")
+    // The worker itself only sees the API; it loads the compiler in a class loader of its own.
+    let api = [j.clone() for j in model.build_tools if j.contains("/kotlin-build-tools-api-") || j.contains("/kotlin-stdlib-")]
+    let args: Vec<str> = [
+        "-Xmx3g",
+        "-Dkotlin.environment.keepalive=true",
+        "-cp",
+        std.text.join(api, ":"),
+        source,
+        socket.clone(),
+        std.path.join(at.home, "snapshots"),
+        all,
+    ]
+    Worker { key, java, args, socket, log: std.path.join(at.home, "$key.log") }
+}
+
+/// Sends one request and prints the compiler's messages. True when the code compiled.
+fn Worker.ask(w: Worker, request: std.bytes.Bytes) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Failed } {
+    // Twice, because a worker can die between builds or be shutting down as we connect. Repeating is
+    // safe: the worker rebuilds everything if the first try was cut off partway.
+    for _ in 0..2 {
+        let text = w.exchange(request)?
+        let end = text.find("\0") catch { NotFound => continue }
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(text[..end]))?
+        return text[end + 1..].trim() == "ok"
+    }
+    fail Failed { message: "the Kotlin worker died twice; see ${w.log}" }
+}
+
+/// The whole reply, or whatever arrived before the worker died.
+fn Worker.exchange(w: Worker, request: std.bytes.Bytes) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Failed } {
+    let fd = w.connect()?
+    defer std.sys.Net.close_quiet(move fd)
+    let reply = std.bytes.Bytes.new()
+    try {
+        std.sys.Net.send(fd, request)?
+        while std.sys.Net.recv(fd, mut reply)? > 0 {}
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+    std.text.from_utf8_lossy(reply)
+}
+
+fn Worker.connect(w: Worker) -> std.os.Fd needs { std.sys.Unix, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Failed } {
+    if (try std.sys.Unix.connect(w.socket)).ok() is .Some(fd) { return fd }
+    // A worker that was killed leaves its socket behind.
+    std.sys.Fs.remove(w.socket) ?? ()
+    let cmd = std.sys.command(w.java)
+    cmd.args = w.args.clone()
+    let log = std.sys.Stream.File { path: w.log.clone() }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: true, reset_sigpipe: true, detached: true })?
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child, .. }) => std.sys.IoChild.abort(move child)
+    }
+    let start = std.sys.Clock.now()
+    while since(start) < START_LIMIT_MS {
+        std.sys.Clock.sleep(std.time.millis(20))
+        if (try std.sys.Unix.connect(w.socket)).ok() is .Some(fd) { return fd }
+    }
+    fail Failed { message: "the Kotlin worker didn't start; see ${w.log}" }
+}

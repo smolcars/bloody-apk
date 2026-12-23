@@ -1,0 +1,110 @@
+namespace bloody
+
+fn src(path: str, hash: str) -> Source { Source { path: path.clone(), stamp: "1:1", hash: hash.clone() } }
+
+fn state(sources: Vec<Source>) -> State { State { args: "a", classpath: "c", sources: sources.clone() } }
+
+test "changes: edited, added and deleted files" {
+    let c = Changes.between([src("a", "1"), src("b", "1"), src("gone", "1")], [src("a", "1"), src("b", "2"), src("new", "1")])
+    assert c.modified == ["b", "new"]
+    assert c.removed == ["gone"]
+}
+
+test "an interrupted edit stays changed after its old text comes back" {
+    let old = state([src("a", "1"), src("b", "1")])
+    let edited = state([src("a", "2"), src("b", "1")])
+    let during = State.pending(old, edited, Changes.between(old.sources, edited.sources))
+    assert Changes.between(during.sources, old.sources).modified == ["a"]
+}
+
+test "an interrupted delete is still reported, and so is the file coming back" {
+    let old = state([src("a", "1"), src("b", "1")])
+    let without = state([src("a", "1")])
+    let during = State.pending(old, without, Changes.between(old.sources, without.sources))
+    assert Changes.between(during.sources, without.sources).removed == ["b"]
+    assert Changes.between(during.sources, old.sources).modified == ["b"]
+}
+
+test "an interrupted full compile stays full" {
+    let old = state([src("a", "1")])
+    let now = State { args: "different", ..state([src("a", "1")]) }
+    let during = State.pending(old, now, Changes.between(old.sources, now.sources))
+    assert during.args != now.args && during.args != old.args
+}
+
+test "state survives saving, and damage reads as empty" {
+    provide { std.sys.MemFs } {
+        let s = state([src("dir/a b.kt", "1")])
+        s.save("state.txt")?
+        assert State.parse(std.sys.Fs.read_text("state.txt")?) == s
+        assert State.parse("bloody1\ta\tc\nhalf a line\n") == State.empty()
+        assert State.parse("") == State.empty()
+    }
+}
+
+test "scan finds sources in order, skips missing folders and notices edits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("s/x")?
+        std.sys.write_text("s/x/B.kt", "b")?
+        std.sys.write_text("s/A.java", "a")?
+        std.sys.write_text("s/notes.txt", "n")?
+        let first = scan(["s", "missing"], [])?
+        assert [f.path.clone() for f in first] == ["s/A.java", "s/x/B.kt"]
+        std.sys.write_text("s/x/B.kt", "changed")?
+        assert Changes.between(first, scan(["s"], first)?).modified == ["s/x/B.kt"]
+    }
+}
+
+test "an edit made and undone while compiling still counts as a change" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("s")?
+        std.sys.write_text("s/A.kt", "one")?
+        std.sys.write_text("s/B.kt", "same")?
+        let compiled = state(scan(["s"], [])?)
+        std.sys.write_text("s/A.kt", "longer")?
+        compiled.doubt_edited()
+        std.sys.write_text("s/A.kt", "one")?
+        assert Changes.between(compiled.sources, scan(["s"], compiled.sources)?).modified == ["s/A.kt"]
+    }
+}
+
+test "report inputs keep files, entries and variables, once each" {
+    provide { std.sys.Stdio.Null } {
+        let row = r#"{"trace":[],"input":[{"text":"file "},{"name":"a.properties"}]}"#
+        let rest = r#"{"trace":[],"input":[{"text":"environment variable "},{"name":"CI"}]},{"trace":[],"input":[{"text":"file system entry "},{"name":"l.properties"}]},{"trace":[],"input":[{"text":"Gradle property "},{"name":"p"}]},{"trace":[]}]}"#
+        let html = "x // begin-report-data {\"diagnostics\":[$row,$row,$rest // end-report-data y"
+        assert report_inputs(html)? == [Input { kind: "file", name: "a.properties" }, Input { kind: "env", name: "CI" }, Input { kind: "entry", name: "l.properties" }]
+    }
+}
+
+test "a sync goes stale when a file, variable or missing file changes" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
+        std.sys.Fs.make_dir_all("/p/s")?
+        std.sys.write_text("/p/build.gradle.kts", "one")?
+        std.sys.Env.Test.set("DSN", "secret")
+        let inputs = [Input { kind: "file", name: "build.gradle.kts" }, Input { kind: "env", name: "DSN" }, Input { kind: "file", name: "local.properties" }]
+        let text = ""
+        for i in inputs { text.push("${i.kind}\t${i.name}\t${fingerprint(at, i)?}\n") }
+        assert !is_synced(at)?
+        std.sys.write_text(inputs_path(at), text)?
+        assert is_synced(at)?
+        assert !text.contains("secret")
+
+        std.sys.write_text("/p/build.gradle.kts", "two")?
+        assert !is_synced(at)?
+        std.sys.write_text("/p/build.gradle.kts", "one")?
+        assert is_synced(at)?
+        std.sys.Env.Test.set("DSN", "other")
+        assert !is_synced(at)?
+        std.sys.Env.Test.set("DSN", "secret")
+        std.sys.write_text("/p/local.properties", "")?
+        assert !is_synced(at)?
+    }
+}
+
+test "variant names become task names" {
+    assert capitalize("regtestDebug") == "RegtestDebug"
+    assert capitalize("Debug") == "Debug"
+    assert capitalize("") == ""
+}

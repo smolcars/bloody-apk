@@ -1,0 +1,105 @@
+// Writes what `bloody` needs to know about one Android variant to a JSON file.
+// Usage: gradlew -I export.init.gradle -Pbloody.variant=V -Pbloody.out=FILE bloodyExport
+import groovy.json.JsonOutput
+
+def props = gradle.startParameter.projectProperties
+def wanted = props['bloody.variant']
+def cap = wanted.capitalize()
+def variants = [:]
+
+gradle.beforeProject { p ->
+    p.pluginManager.withPlugin('com.android.application') {
+        def ac = p.extensions.getByName('androidComponents')
+        ac.onVariants(ac.selector().all()) { v -> if (v.name == wanted) variants[p.path] = v }
+    }
+}
+
+// Tasks from these packages are ones `bloody` knows how to replace; anything else is reported.
+def known = ['com.android.', 'org.jetbrains.kotlin.', 'com.google.devtools.ksp.', 'org.gradle.api.tasks.compile.JavaCompile']
+
+gradle.projectsEvaluated {
+    if (variants.size() != 1) {
+        throw new GradleException("bloody: expected one Android app with variant '$wanted', found ${variants.keySet()}")
+    }
+    def app = gradle.rootProject.project(variants.keySet().first())
+    def v = variants[app.path]
+    def ktProvider = app.tasks.named("compile${cap}Kotlin")
+
+    app.tasks.register('bloodyExport') { t ->
+        // Generated sources and R.jar come from Gradle until bloody builds them itself.
+        t.dependsOn { ktProvider.get().taskDependencies.getDependencies(ktProvider.get()) }
+        t.doLast {
+            def kt = ktProvider.get()
+            def cl = kt.class.classLoader
+            def ctx = cl.loadClass('org.jetbrains.kotlin.gradle.plugin.KotlinCompilerArgumentsProducer$CreateCompilerArgumentsContext').Companion.default
+            def argsObj = kt.createCompilerArguments(ctx)
+            // The project's own compiler flags share this list with the source files.
+            def sources = (kt.sources.files + kt.javaSources.files)*.path as Set
+            argsObj.freeArgs = argsObj.freeArgs.findAll { !(it in sources) }
+            argsObj.destination = null
+            argsObj.classpath = null
+            def args = cl.loadClass('org.jetbrains.kotlin.compilerRunner.ArgumentUtils').convertArgumentsToStringList(argsObj)
+
+            def seen = [] as LinkedHashSet
+            def visit
+            visit = { task -> if (seen.add(task)) task.taskDependencies.getDependencies(task).each { visit(it) } }
+            visit(app.tasks.named("assemble$cap").get())
+            def custom = seen.findAll { task ->
+                def type = task.class.name - '_Decorated'
+                !task.actions.isEmpty() && !known.any { type.startsWith(it) }
+            }.collect { [path: it.path, type: it.class.name - '_Decorated'] }
+
+            def unfinished = []
+            def dirs = { name ->
+                def s = v.sources."$name"
+                if (s == null) return []
+                def found
+                try {
+                    found = s.all.get()
+                } catch (IllegalStateException | InvalidUserCodeException e) {
+                    // Some folder here is made by a task that hasn't run, so only the checked-in ones have paths yet.
+                    unfinished << name
+                    found = s.static.get()
+                }
+                found.flatten().collect { it.asFile.path }.unique()
+            }
+            def out = v.outputs.first()
+            def root = gradle.rootProject
+            def model = [
+                variant: v.name,
+                module: app.path,
+                modules: root.allprojects.findAll { it.buildFile.exists() }*.path,
+                application_id: v.applicationId.get(),
+                namespace: v.namespace.get(),
+                min_sdk: v.minSdk.apiLevel,
+                target_sdk: v.targetSdk.apiLevel,
+                version_code: out.versionCode.orNull ?: 0,
+                version_name: out.versionName.orNull ?: '',
+                debuggable: v.debuggable,
+                build_config: v.buildConfigFields.get().collect { k, f -> [name: k, kind: f.type, value: f.value.toString()] },
+                kotlin_dirs: (dirs('kotlin') + dirs('java')).unique(),
+                res_dirs: dirs('res'),
+                asset_dirs: dirs('assets'),
+                manifests: v.sources.manifests.all.get().collect { it.asFile.path },
+                libraries: v.runtimeConfiguration.incoming.resolutionResult.allComponents
+                    .findAll { it.id instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier }
+                    .collect { it.id.displayName }.sort(),
+                custom_tasks: custom,
+                unfinished: unfinished,
+                build_files: (root.allprojects*.buildFile + [
+                    new File(gradle.gradleUserHomeDir, 'gradle.properties'),
+                ] + ['settings.gradle.kts', 'settings.gradle', 'gradle.properties', 'local.properties', 'gradle/wrapper/gradle-wrapper.properties']
+                    .collect { new File(root.projectDir, it) })*.path,
+                nested_builds: gradle.includedBuilds*.name + (new File(root.projectDir, 'buildSrc').exists() ? ['buildSrc'] : []),
+                java_home: System.getProperty('java.home'),
+                build_tools: app.configurations.getByName('kotlinBuildToolsApiClasspath').files*.path,
+                kotlin_args: args,
+                classpath: kt.libraries.files*.path,
+                // Only for checking bloody's own source scan against Gradle's.
+                kotlin_sources: sources.sort(),
+                gradle_classes: kt.destinationDirectory.get().asFile.path,
+            ]
+            new File(props['bloody.out']).text = JsonOutput.prettyPrint(JsonOutput.toJson(model))
+        }
+    }
+}
