@@ -82,7 +82,8 @@ fn pack(at: Paths, model: Model, worker: Worker) -> bool needs { std.sys.Fs, std
 /// Puts the APK on the connected device and opens the app.
 fn launch(at: Paths, model: Model) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
-    let _ = adb(model, ["install", "-r", apk_path(at)])?
+    // Only sends what changed since the last install.
+    let _ = adb(model, ["install", "-r", "--fastdeploy", apk_path(at)])?
     let found = adb(model, ["shell", "cmd", "package", "resolve-activity", "--brief", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", model.application_id.clone()])?
     // Android answers with a screen of its own when the app has several to choose from.
     let screens = [l.trim().clone() for l in found.lines() if l.trim().starts_with("${model.application_id}/")]
