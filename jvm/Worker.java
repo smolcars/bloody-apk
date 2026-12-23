@@ -75,6 +75,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 import java.util.jar.Manifest;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -269,9 +270,11 @@ public final class Worker {
                 if (!classes.containsKey(name) || classes.get(name).equals(old.get(name))) continue;
                 names.add(name.replaceAll(isLoose(file.getValue().call()) ? "[^/]*$" : "(\\$.*)?\\.class$", "").replace('/', '.'));
             }
+            Predicate<String> changed = hasAny(names);
             for (Path source : names.isEmpty() ? List.<Path>of() : r.sources) {
-                String code = Files.readString(source).replaceAll("(?m)^\\s*(package|import)\\b[^;*\n]*(;|$)", "").replace("`", "");
-                if (!r.modified.contains(source.toFile()) && hasAny(code, names)) r.modified.add(source.toFile());
+                if (r.modified.contains(source.toFile())) continue;
+                String code = Files.readString(source).replaceAll("(?m)^\\s*(package|import)\\b[^;*\n]*(;|$)", "").replace("`", " ");
+                if (changed.test(code)) r.modified.add(source.toFile());
             }
         }
         Files.writeString(running, "");
@@ -309,9 +312,18 @@ public final class Worker {
         }
     }
 
-    /** Whether any of these full names could be in some Kotlin code, where one can go on in the next line, after a comment. */
-    static boolean hasAny(String code, Set<String> names) {
-        return names.stream().anyMatch(name -> Stream.of(name.split("\\.")).allMatch(code::contains));
+    /** Whether Kotlin code could have one of these full names in it. One can go on in the next line, or after a comment, which counts as one. */
+    static Predicate<String> hasAny(Set<String> names) {
+        Map<List<String>, Pattern> found = new HashMap<>();
+        for (String name : names) {
+            List<String> parts = List.of(name.split("\\."));
+            String full = Pattern.quote(parts.get(parts.size() - 1)) + "(?!\\w)";
+            for (int i = parts.size() - 2; i >= 0; i--) full = Pattern.quote(parts.get(i)) + "\\s*+(/[/*]|\\.\\s*+(/[/*]|" + full + "))";
+            // Everything can use what isn't in a package.
+            found.put(parts, Pattern.compile(name.isEmpty() ? "" : "(?<!\\w)" + full));
+        }
+        // Looking for the parts first is much faster.
+        return code -> found.entrySet().stream().anyMatch(e -> e.getKey().stream().allMatch(code::contains) && e.getValue().matcher(code).find());
     }
 
     /** Notes what other Kotlin code can see of the classes in a folder or jar. */
@@ -449,6 +461,18 @@ public final class Worker {
         return file.replace(".class", "") + "\t" + hash(type) + "\t" + names.stream().map(String::valueOf).collect(Collectors.joining(" ")) + "\t" + kind;
     }
 
+    /** The same for a class of an {@code R}, but with the names of its resources. */
+    static String resourceLine(String file, byte[] type) throws Exception {
+        Set<String> names = new TreeSet<>();
+        new ClassReader(type).accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override public FieldVisitor visitField(int access, String name, String type, String signature, Object value) {
+                names.add(name);
+                return null;
+            }
+        }, ClassReader.SKIP_CODE);
+        return file.replace(".class", "") + "\t" + hash(type) + "\t" + String.join(" ", names) + "\tresource";
+    }
+
     /** The classes that changed between these lines, and those that mention one of them, and so on. */
     static Set<String> affected(List<String> old, List<String> now) {
         Set<String> all = new LinkedHashSet<>(old), same = new HashSet<>(old), found = new TreeSet<>();
@@ -458,7 +482,8 @@ public final class Worker {
         Deque<String> todo = new ArrayDeque<>();
         for (String line : all) {
             String[] parts = line.split("\t", -1);
-            for (String name : parts[2].split(" ")) users.computeIfAbsent(name, n -> new HashSet<>()).add(parts[0]);
+            // The classes of an `R` mention each other too, but only because they are in the same place.
+            if (!parts[3].equals("resource")) for (String name : parts[2].split(" ")) users.computeIfAbsent(name, n -> new HashSet<>()).add(parts[0]);
             if (!same.contains(line)) todo.add(parts[0]);
         }
         while (!todo.isEmpty()) {
@@ -466,6 +491,17 @@ public final class Worker {
             if (found.add(name)) todo.addAll(users.getOrDefault(String.valueOf(name.hashCode()), Set.of()));
         }
         return found;
+    }
+
+    /** The names of the resources that are only in one of the two. */
+    static Set<String> moved(List<String> old, List<String> now) {
+        Set<String> before = resources(old), after = resources(now);
+        return Stream.concat(before.stream().filter(r -> !after.contains(r)), after.stream().filter(r -> !before.contains(r))).map(r -> r.replaceAll(".*/", "")).collect(Collectors.toSet());
+    }
+
+    /** All the resources in these lines, each after its class. */
+    static Set<String> resources(List<String> types) {
+        return types.stream().map(line -> line.split("\t", -1)).filter(p -> p[3].equals("resource") && !p[2].isEmpty()).flatMap(p -> Stream.of(p[2].split(" ")).map(name -> p[0] + "/" + name)).collect(Collectors.toSet());
     }
 
     /**
@@ -480,7 +516,7 @@ public final class Worker {
             if (parts[3].equals("loose")) return true;
             names.add(parts[0].replaceAll(".*[/$]", ""));
         }
-        for (Path source : names.isEmpty() ? List.<Path>of() : sources) if (hasAny(Files.readString(source), names)) return true;
+        for (Path source : names.isEmpty() ? List.<Path>of() : sources) if (names.stream().anyMatch(Files.readString(source)::contains)) return true;
         return false;
     }
 
@@ -549,12 +585,18 @@ public final class Worker {
         for (Path entry : r.own) {
             Path known = Path.of(entry + ".types");
             if (Files.exists(known)) types.addAll(Files.readAllLines(known));
-            else for (var file : files(entry).entrySet()) if (file.getKey().endsWith(".class")) types.add(typeLine(file.getKey(), file.getValue().call(), "resource"));
+            else for (var file : files(entry).entrySet()) if (file.getKey().endsWith(".class")) types.add(resourceLine(file.getKey(), file.getValue().call()));
         }
         List<String> old = full ? List.of() : Files.readAllLines(last);
         Set<String> affected = affected(old, types);
         // KSP only finds the code that names one of them, and not what gets its type from a function or has another name for it.
         full = full || canUse(r.sources, affected, old) || canUse(r.sources, affected, types);
+        // Nor code with the name of a resource that wasn't there last time or isn't now, such as `val title = R.string.title`, which had no type.
+        Set<String> moved = full ? Set.of() : moved(old, types);
+        for (Path source : moved.isEmpty() ? List.<Path>of() : r.sources) {
+            if (r.modified.contains(source.toFile())) continue;
+            if (Stream.of(Files.readString(source).split("[^\\p{javaJavaIdentifierPart}]|\\$")).anyMatch(moved::contains)) r.modified.add(source.toFile());
+        }
         Files.writeString(running, "");
         if (full) delete(r.work);
         // KSP puts back what is still good from its own copies.
