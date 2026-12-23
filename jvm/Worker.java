@@ -21,7 +21,9 @@ import com.android.zipflinger.ZipArchive;
 import com.android.zipflinger.ZipSource;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -63,6 +65,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -237,8 +240,7 @@ public final class Worker {
         Path running = r.work.resolveSibling("running");
         boolean full = r.full || Files.exists(running);
         if (full && !r.full) out.write("the last compile didn't finish cleanly, so everything is recompiled\n");
-        // Kotlin finds the code that used a member of these classes, but not always the code that used a class that is gone.
-        Map<String, String> classes = new TreeMap<>();
+        TreeMap<String, String> classes = new TreeMap<>();
         for (Path entry : r.own) for (var file : files(entry).entrySet()) {
             // No other code can use the ones without a name.
             if (file.getKey().endsWith(".class") && !file.getKey().matches(".*\\$\\d+\\.class")) classes.put(file.getKey(), hash(file.getValue().call()));
@@ -246,18 +248,29 @@ public final class Worker {
         Path last = r.work.resolveSibling("own.txt");
         Map<String, String> old = new TreeMap<>();
         if (!full && Files.exists(last)) for (String line : Files.readAllLines(last)) old.put(line.split("\t")[0], line.split("\t", 2)[1]);
-        full |= !Files.exists(last) || !classes.keySet().containsAll(old.keySet());
+        full |= !Files.exists(last);
         if (!full) {
-            // Nor code that only gives the full name of something. So every file with the name of a changed class in it counts as changed, or
-            // that of its package when the class only stands for what is outside of classes in Kotlin.
+            // Kotlin doesn't notice code that only gives the full name of something. So every file with the name of a changed class in it
+            // counts as changed, or that of its package when the class only stands for what is outside of classes in Kotlin. Imports don't
+            // count, except for one of a whole package, which is an error once nothing is left in there.
             Set<String> names = new TreeSet<>();
+            // Of a class that is gone, nothing tells anymore which of the two it was.
+            for (String name : old.keySet()) if (!classes.containsKey(name)) {
+                String folder = name.replaceAll("[^/]*$", ""), next;
+                // With the packages around it that are gone too.
+                do {
+                    names.add(folder.replace('/', '.'));
+                    folder = folder.replaceAll("[^/]*/$", "");
+                    next = classes.ceilingKey(folder);
+                } while (!folder.isEmpty() && (next == null || !next.startsWith(folder)));
+            }
             for (Path entry : r.own) for (var file : files(entry).entrySet()) {
                 String name = file.getKey();
                 if (!classes.containsKey(name) || classes.get(name).equals(old.get(name))) continue;
                 names.add(name.replaceAll(isLoose(file.getValue().call()) ? "[^/]*$" : "(\\$.*)?\\.class$", "").replace('/', '.'));
             }
             for (Path source : names.isEmpty() ? List.<Path>of() : r.sources) {
-                String code = Files.readString(source).replaceAll("(?m)^\\s*(package|import)\\b.*$", "").replace("`", "");
+                String code = Files.readString(source).replaceAll("(?m)^\\s*(package|import)\\b[^;*\n]*(;|$)", "").replace("`", "");
                 if (!r.modified.contains(source.toFile()) && hasAny(code, names)) r.modified.add(source.toFile());
             }
         }
@@ -327,7 +340,8 @@ public final class Worker {
     /**
      * Puts the classes and files of a module together in {@code dest}, changed by the module's plugins, and a hash of what other code
      * can see of them in the file {@code seen}. That is what Kotlin's own incremental compiler goes by, which knows about functions that
-     * are copied to where they are used, and everything in the class files that isn't inside of a method.
+     * are copied to where they are used, and everything in the class files that isn't inside of a method. The file {@code types} has the
+     * latter for each class on its own.
      */
     static boolean finish(KotlinToolchains kotlin, Request r) throws Exception {
         Map<String, Callable<byte[]>> files = new TreeMap<>();
@@ -346,14 +360,23 @@ public final class Worker {
         }
         for (String old : files(r.dest).keySet()) if (!files.containsKey(old)) Files.delete(r.dest.resolve(old));
         Files.createDirectories(r.dest);
+        // Compilers take an empty folder for a package.
+        try (var all = Files.walk(r.dest)) {
+            for (Path folder : all.filter(f -> Files.isDirectory(f) && !f.equals(r.dest)).sorted(Comparator.reverseOrder()).toList()) {
+                if (folder.toFile().list().length == 0) Files.delete(folder);
+            }
+        }
         List<byte[]> all = new ArrayList<>(), getters = new ArrayList<>();
+        List<String> types = new ArrayList<>();
         for (var file : files.entrySet()) {
             byte[] bytes = file.getValue().call();
             Path to = r.dest.resolve(file.getKey());
             Files.createDirectories(to.getParent());
             Files.write(to, bytes);
             boolean isClass = file.getKey().endsWith(".class");
-            all.add(isClass ? outline(bytes, "") : (file.getKey() + hash(bytes)).getBytes(StandardCharsets.UTF_8));
+            byte[] visible = isClass ? outline(bytes, "") : (file.getKey() + hash(bytes)).getBytes(StandardCharsets.UTF_8);
+            all.add(visible);
+            if (isClass && visible.length > 0) types.add(typeLine(file.getKey(), visible, isLoose(bytes) ? "loose" : "class"));
             // In Kotlin, `getName()` of a Java class is also `name`, and Kotlin doesn't notice when that changes.
             if (isClass && !new String(bytes, StandardCharsets.ISO_8859_1).contains("Lkotlin/Metadata;")) getters.add(outline(bytes, "(get|set|is)[^a-z].*"));
         }
@@ -362,6 +385,7 @@ public final class Worker {
             snapshot(JvmPlatformToolchain.from(kotlin), session, r.dest, snap);
         }
         all.add(Files.readAllBytes(snap));
+        write(Path.of(r.dest + ".types"), String.join("\n", types).getBytes(StandardCharsets.UTF_8));
         write(Path.of(r.dest + ".getters"), hash(getters.toArray(byte[][]::new)).getBytes(StandardCharsets.UTF_8));
         write(seen, hash(all.toArray(byte[][]::new)).getBytes(StandardCharsets.UTF_8));
         return true;
@@ -381,8 +405,8 @@ public final class Worker {
 
     /**
      * A class without what is inside of its methods, the private methods that Kotlin makes of that, and its place in a file. It has the other
-     * private members, because code generators look at their annotations. Empty for one that has no name. With {@code only}, just the methods
-     * with such names that aren't private.
+     * private members, because code generators look at their annotations. Kotlin keeps those of a property on a method of their own. Empty for
+     * a class that has no name. With {@code only}, just the methods with such names that aren't private.
      */
     static byte[] outline(byte[] type, String only) {
         ClassWriter out = new ClassWriter(0);
@@ -399,10 +423,65 @@ public final class Worker {
             }
             @Override public MethodVisitor visitMethod(int access, String name, String type, String signature, String[] exceptions) {
                 boolean isPrivate = (access & Opcodes.ACC_PRIVATE) != 0;
-                return isPrivate && name.contains("$") || !only.isEmpty() && (isPrivate || !name.matches(only)) ? null : super.visitMethod(access, name, type, signature, exceptions);
+                return isPrivate && name.contains("$") && !name.endsWith("$annotations") || !only.isEmpty() && (isPrivate || !name.matches(only)) ? null : super.visitMethod(access, name, type, signature, exceptions);
             }
         }, ClassReader.SKIP_CODE);
         return named[0] ? out.toByteArray() : new byte[0];
+    }
+
+    /**
+     * A class, a hash of it, a number for every name in it, some of which are those of the classes that it mentions, and what kind it is.
+     * Only numbers, because a text in it can be a secret. If two names have the same one, that only means more work.
+     */
+    static String typeLine(String file, byte[] type, String kind) throws Exception {
+        Set<Integer> names = new TreeSet<>();
+        ClassReader reader = new ClassReader(type);
+        for (int i = 1; i < reader.getItemCount(); i++) {
+            int at = reader.getItem(i);
+            // A text. The names in it can be part of a signature, as in `Ljava/util/List<Lone/One;>;`.
+            if (at == 0 || type[at - 1] != 1) continue;
+            for (String part : new DataInputStream(new ByteArrayInputStream(type, at, type.length - at)).readUTF().split("[.;:<>\\[]")) {
+                // Simple types can come first, as in `(IILone/One;)`, or the sign of a type parameter.
+                names.add(part.hashCode());
+                names.add(part.replaceFirst("^[-+*^()BCDFIJSZV]*L", "").hashCode());
+            }
+        }
+        return file.replace(".class", "") + "\t" + hash(type) + "\t" + names.stream().map(String::valueOf).collect(Collectors.joining(" ")) + "\t" + kind;
+    }
+
+    /** The classes that changed between these lines, and those that mention one of them, and so on. */
+    static Set<String> affected(List<String> old, List<String> now) {
+        Set<String> all = new LinkedHashSet<>(old), same = new HashSet<>(old), found = new TreeSet<>();
+        all.addAll(now);
+        same.retainAll(new HashSet<>(now));
+        Map<String, Set<String>> users = new HashMap<>();
+        Deque<String> todo = new ArrayDeque<>();
+        for (String line : all) {
+            String[] parts = line.split("\t", -1);
+            for (String name : parts[2].split(" ")) users.computeIfAbsent(name, n -> new HashSet<>()).add(parts[0]);
+            if (!same.contains(line)) todo.add(parts[0]);
+        }
+        while (!todo.isEmpty()) {
+            String name = todo.remove();
+            if (found.add(name)) todo.addAll(users.getOrDefault(String.valueOf(name.hashCode()), Set.of()));
+        }
+        return found;
+    }
+
+    /**
+     * Whether code can use one of the classes in {@code found}. Every way to one starts with a name in the code, of a class that is or
+     * mentions it, or of something outside of classes. Those with the names of resources don't count, because what they have are only numbers.
+     */
+    static boolean canUse(List<Path> sources, Set<String> found, List<String> types) throws IOException {
+        Set<String> names = new TreeSet<>();
+        for (String line : types) {
+            String[] parts = line.split("\t", -1);
+            if (!found.contains(parts[0]) || parts[3].equals("resource")) continue;
+            if (parts[3].equals("loose")) return true;
+            names.add(parts[0].replaceAll(".*[/$]", ""));
+        }
+        for (Path source : names.isEmpty() ? List.<Path>of() : sources) if (hasAny(Files.readString(source), names)) return true;
+        return false;
     }
 
     /** Adds the app's resources to its assets, for tests with Robolectric. */
@@ -463,8 +542,19 @@ public final class Worker {
     /** Runs KSP the way its Gradle plugin does. Everything goes through reflection because each project brings its own version. */
     static boolean generate(Request r, BufferedWriter out) throws Exception {
         // KSP's records can't be trusted after a run that failed or was killed, so only a clean one is built upon.
-        Path running = r.work.resolveSibling("running");
-        boolean full = r.full || Files.exists(running);
+        Path running = r.work.resolveSibling("running"), last = r.work.resolveSibling("types.txt");
+        boolean full = r.full || Files.exists(running) || !Files.exists(last);
+        // The classes with the names of the app's resources and those of the other modules, as they are now.
+        List<String> types = new ArrayList<>();
+        for (Path entry : r.own) {
+            Path known = Path.of(entry + ".types");
+            if (Files.exists(known)) types.addAll(Files.readAllLines(known));
+            else for (var file : files(entry).entrySet()) if (file.getKey().endsWith(".class")) types.add(typeLine(file.getKey(), file.getValue().call(), "resource"));
+        }
+        List<String> old = full ? List.of() : Files.readAllLines(last);
+        Set<String> affected = affected(old, types);
+        // KSP only finds the code that names one of them, and not what gets its type from a function or has another name for it.
+        full = full || canUse(r.sources, affected, old) || canUse(r.sources, affected, types);
         Files.writeString(running, "");
         if (full) delete(r.work);
         // KSP puts back what is still good from its own copies.
@@ -485,15 +575,10 @@ public final class Worker {
             String folder = Map.of("Class", "classes", "Resource", "resources").getOrDefault(kind, kind.toLowerCase());
             r.settings.put(kind + "OutputDir", List.of(r.dest.resolve(folder).toString()));
         }
-        // The classes with the names of the app's resources, which can come and go.
-        Set<String> names = files(r.own.get(0)).keySet(), classes = new TreeSet<>(names);
-        Path last = r.work.resolveSibling("R.txt");
-        if (Files.exists(last)) classes.addAll(Files.readAllLines(last));
         if (!full) {
             r.settings.put("ModifiedSources", r.modified.stream().map(File::getPath).toList());
             r.settings.put("RemovedSources", r.removed.stream().map(File::getPath).toList());
-            // All of them, because this doesn't know which ones did. Few processors look at them.
-            r.settings.put("ChangedClasses", classes.stream().map(name -> name.replace(".class", "").replaceAll("[/$]", ".")).toList());
+            r.settings.put("ChangedClasses", affected.stream().map(name -> name.replaceAll("[/$]", ".")).toList());
         }
         for (var setting : r.settings.entrySet()) {
             Method setter = null;
@@ -528,7 +613,7 @@ public final class Worker {
             // KSP makes no folder when it generates nothing, and without one `bloody` would start over.
             Files.createDirectories(r.dest);
             if (ok) {
-                Files.write(last, names);
+                Files.write(last, types);
                 Files.delete(running);
             }
             return ok;

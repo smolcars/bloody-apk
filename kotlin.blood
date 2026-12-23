@@ -339,16 +339,16 @@ fn ksp_step(at: Paths, model: Model, worker: Worker, began: std.time.Timestamp) 
             if l.starts_with(key) && !l.contains(ksp_out(at)) { jars.push(l[key.len()..].clone()) }
         }
     }
-    let own = res_path(at, "compile-R.jar")
-    jars.retain { p => p != own }
+    let own = known_in(jars)
+    jars.retain { p => !own.contains(p) }
     let lines = model.ksp.clone()
-    lines.push("own	$own")
+    for p in own { lines.push("own	$p") }
     // shortcut: a changed library reruns every processor on every file, tell KSP which classes changed if that gets slow.
     // shortcut: a file that only the text of an option points to isn't tracked, like in Gradle. Add it to `jars` when a processor reads one.
     let args = hash_of("${at.project}\n${worker.key}\n${content_key(model.compiler_inputs)?}\n${classpath_key(jars)?}\n${std.text.join(model.ksp, "\n")}")
     let roots = "set\tJavaSourceRoots="
     let dirs = [l[roots.len()..].clone() for l in model.ksp if l.starts_with(roots)]
-    Step { name: "ksp", out: ksp_out(at), args, classpath: classpath_key([own])?, lines, dirs, reads: model.compiler_inputs.clone(), began, shapes: true }
+    Step { name: "ksp", out: ksp_out(at), args, classpath: classpath_key(own)?, lines, dirs, reads: model.compiler_inputs.clone(), began, shapes: true }
 }
 
 /// Generates and compiles the code of the app or of another module. `Failed` when it has errors, which are already printed.
