@@ -19,6 +19,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import org.jetbrains.kotlin.buildtools.api.BaseIncrementalCompilationConfiguration;
 import org.jetbrains.kotlin.buildtools.api.CompilationResult;
 import org.jetbrains.kotlin.buildtools.api.KotlinLogger;
@@ -147,7 +148,7 @@ public final class Worker {
 
     /** A summary of one classpath entry's ABI, which tells the compiler what a changed library affects. */
     static Path snapshot(KotlinToolchains.BuildSession session, JvmPlatformToolchain jvm, Path cache, Path entry, ClassSnapshotGranularity detail) throws Exception {
-        String stamp = Files.isDirectory(entry) ? "dir" : Files.getLastModifiedTime(entry) + ":" + Files.size(entry);
+        String stamp = Files.isDirectory(entry) ? "dir" : new TreeMap<>(Files.readAttributes(entry, "unix:ctime,ino,size")).toString();
         byte[] key = MessageDigest.getInstance("SHA-256").digest((entry + "|" + stamp + "|" + detail).getBytes(StandardCharsets.UTF_8));
         Path file = cache.resolve(HexFormat.of().formatHex(key, 0, 16) + ".snap");
         // A directory's own timestamp says nothing about the classes inside it, so redo those every time.

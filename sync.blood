@@ -19,6 +19,15 @@ pub struct Model {
     pub kotlin_dirs: Vec<str>
     pub kotlin_sources: Vec<str>
     pub classpath: Vec<str>
+    pub local_libraries: Vec<LocalLibrary>
+}
+
+/// A library that isn't from Gradle's download cache, as it was when Gradle read it.
+@derive(std.Json)
+pub struct LocalLibrary {
+    pub path: str
+    pub ms: i64
+    pub len: u64
 }
 
 /// A task from a plugin that bloody doesn't know how to replace.
@@ -46,22 +55,10 @@ fn read_model(at: Paths) -> Model needs { std.sys.Fs } fails { std.sys.IoError, 
 /// Asks Gradle for the project's setup, and for every file and variable its build scripts read.
 fn sync(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
-    let began = std.sys.Clock.wall()
     std.sys.Fs.remove(inputs_path(at)) ?? ()
-
-    // The list of inputs comes first. If they are still the same after the setup was read, it was read from them.
-    // Storing a configuration cache entry makes Gradle report everything its configuration depended on.
-    let mark = "BLOODY_${began.ns}"
-    gradle(at, ["-Dbloody.mark=$mark", "assemble${capitalize(at.variant)}", "--dry-run", "--configuration-cache", "--configuration-cache-problems=warn", "-Dorg.gradle.configuration-cache.internal.recreate-cache=true"])?
-    let inputs: Vec<Input> = []
-    for line in std.text.from_utf8_lossy(std.sys.Fs.read("${model_path(at)}.inputs")?).lines() {
-        let tab = line.find("\t") catch { NotFound => continue }
-        inputs.push(Input { kind: line[..tab].clone(), name: line[tab + 1..].clone() })
-    }
-    for name in ["GRADLE_OPTS", "GRADLE_USER_HOME", "JAVA_HOME", "JAVA_OPTS"] { inputs.push(Input { kind: "env", name: name.clone() }) }
-    inputs.push(Input { kind: "envs", name: "ORG_GRADLE_PROJECT_" })
-    inputs.append_move(report_inputs(take_report(at, mark, began)?)?)
-    let before = [fingerprint(at, i)? for i in inputs]
+    let inputs = read_inputs(at)?
+    let before = fingerprints(at, inputs)?
+    let stamps = file_stamps(at, inputs)
 
     gradle(at, ["bloodyExport", "--no-configuration-cache"])?
     let model = read_model(at)?
@@ -73,26 +70,55 @@ fn sync(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
         fail Failed { message: "found ${scanned.len()} source files but Gradle compiles ${model.kotlin_sources.len()}, so this project picks its sources in a way that isn't supported yet" }
     }
 
-    let lines = ""
-    for n in 0..inputs.len() {
-        let i = inputs[n]
-        if fingerprint(at, i)? != before[n] { fail Failed { message: "${i.name} changed while Gradle was reading the setup; run it again" } }
-        // Gradle may have made the list from an older version of this file, so the list can't be trusted for long.
-        let now = if changed_since(at, i, began) { "changed during sync" } else { before[n].clone() }
-        lines.push("${i.kind}\t${i.name}\t$now\n")
+    // The same answers before and after the export mean that it read the same setup. The stamps notice a file that was
+    // changed and changed back.
+    let same = read_inputs(at)? == inputs && fingerprints(at, inputs)? == before && file_stamps(at, inputs) == stamps
+    for l in model.local_libraries {
+        let st = target_stat(l.path)?
+        if st.modified.ns / 1_000_000 != l.ms || st.len != l.len { same = false }
+        inputs.push(Input { kind: "stamp", name: l.path.clone() })
     }
-    std.sys.Fs.write_atomic(inputs_path(at), std.bytes.of_str(lines))?
+    if !same { fail Failed { message: "the project's setup changed while Gradle was reading it; run it again" } }
+    std.sys.Fs.write_atomic(inputs_path(at), std.bytes.of_str("${at.project}\n${fingerprints(at, inputs)?}"))?
 
     std.sys.Stdio.eprintln("sync: ${model.application_id} ${model.version_name}, ${model.libraries.len()} libraries, ${scanned.len()} source files, ${inputs.len()} inputs tracked (${since(start)} ms)")
     for u in model.unfinished { std.sys.Stdio.eprintln("sync: a custom task generates some of the $u, so that list is incomplete") }
     for t in model.custom_tasks { std.sys.Stdio.eprintln("sync: still needs Gradle for ${t.path} (${t.kind})") }
 }
 
+/// Everything Gradle reads to configure the project, sorted.
+fn read_inputs(at: Paths) -> Vec<Input> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Failed } {
+    let mark = "BLOODY_${std.sys.Clock.wall().ns}"
+    // Storing a configuration cache entry makes Gradle report everything its configuration depended on.
+    gradle(at, ["-Dbloody.mark=$mark", "assemble${capitalize(at.variant)}", "--dry-run", "--configuration-cache", "--configuration-cache-problems=warn", "-Dorg.gradle.configuration-cache.internal.recreate-cache=true"])?
+    let inputs: Vec<Input> = []
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read("${model_path(at)}.inputs")?).lines() {
+        let tab = line.find("\t") catch { NotFound => continue }
+        inputs.push(Input { kind: line[..tab].clone(), name: line[tab + 1..].clone() })
+    }
+    for name in ["GRADLE_OPTS", "GRADLE_USER_HOME", "JAVA_HOME", "JAVA_OPTS"] { inputs.push(Input { kind: "env", name: name.clone() }) }
+    inputs.push(Input { kind: "envs", name: "ORG_GRADLE_PROJECT_" })
+    inputs.append_move(report_inputs(take_report(at, mark)?, mark)?)
+    inputs.sort_by { a, b => "${a.kind}\t${a.name}".cmp("${b.kind}\t${b.name}") }
+    move inputs
+}
+
+fn fingerprints(at: Paths, inputs: [Input]) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let out = ""
+    for i in inputs { out.push("${i.kind}\t${i.name}\t${fingerprint(at, i)?}\n") }
+    move out
+}
+
+fn file_stamps(at: Paths, inputs: [Input]) -> str needs { std.sys.Fs } {
+    std.text.join([file_stamp(input_file(at, i)) ?? "missing" for i in inputs if i.kind == "file"], "\n")
+}
+
 /// Whether every input still looks the way it did at the last sync.
 fn is_synced(at: Paths) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let text = std.sys.Fs.read_text(inputs_path(at)) ?? ""
-    if text.is_empty() { return false }
-    for line in text.lines() {
+    let lines = (std.sys.Fs.read_text(inputs_path(at)) ?? "").lines()
+    // A copied project brings this file along, with paths into the original.
+    if lines.len() == 0 || lines[0] != at.project { return false }
+    for line in lines[1..] {
         let parts = line.split("\t")
         if parts.len() != 3 { return false }
         if fingerprint(at, Input { kind: parts[0].clone(), name: parts[1].clone() })? != parts[2] { return false }
@@ -121,8 +147,8 @@ fn capitalize(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-/// One thing Gradle's configuration read: a `file`'s contents, whether an `entry` exists, the
-/// names in a `dir` or in a whole `tree`, an `env` variable, or all `envs` that start with `name`.
+/// One thing the setup depends on: a `file`'s contents or only its `stamp`, what kind of `entry` is
+/// there, the names in a `dir` or in a whole `tree`, an `env` variable, or all `envs` that start with `name`.
 @derive(Eq, Show)
 pub struct Input {
     pub kind: str
@@ -131,14 +157,6 @@ pub struct Input {
 
 /// `name` relative to the project, as Gradle reports it, or already absolute.
 fn input_file(at: Paths, i: Input) -> str { std.path.normalize(std.path.join(at.project, i.name)) }
-
-fn changed_since(at: Paths, i: Input, began: std.time.Timestamp) -> bool needs { std.sys.Fs } {
-    if i.kind != "file" { return false }
-    match (try target_stat(input_file(at, i))).ok() {
-        .Some(st) => st.modified.ns >= began.ns
-        .None => false
-    }
-}
 
 /// The input's current state. Variables are hashed because they can hold secrets.
 fn fingerprint(at: Paths, i: Input) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
@@ -158,15 +176,17 @@ fn fingerprint(at: Paths, i: Input) -> str needs { std.sys.Fs, std.sys.Env } fai
         return hex(std.hash.blake3(std.bytes.of_str(std.text.join(all, "\n"))))
     }
     let path = input_file(at, i)
-    if (try target_stat(path)).ok() is .None { return "missing" }
-    if i.kind == "entry" { return "present" }
+    let .Some(st) = (try target_stat(path)).ok() else { return "missing" }
+    if i.kind == "entry" { return if st.kind is .Dir { "folder" } else { "file" } }
+    if i.kind == "stamp" { return file_stamp(path)? }
+    if (i.kind == "file") == (st.kind is .Dir) { return "replaced" }
     if i.kind == "file" { return hex(std.hash.blake3(std.sys.Fs.read(path)?)) }
     let names: Vec<str> = []
     let todo: Vec<str> = [path]
     while (try todo.pop()).ok() is .Some(dir) {
         for e in std.sys.Fs.list(dir)? {
             let each = std.path.join(dir, e.name)
-            if i.kind == "tree" && is_dir(each, e.kind)? { todo.push(each.clone()) }
+            if i.kind == "tree" && is_dir(each, e.kind) { todo.push(each.clone()) }
             names.push(each)
         }
     }
@@ -175,7 +195,7 @@ fn fingerprint(at: Paths, i: Input) -> str needs { std.sys.Fs, std.sys.Env } fai
 }
 
 /// The configuration cache report that mentions `mark`. Removes it, because `mark` makes each one a new file.
-fn take_report(at: Paths, mark: str, began: std.time.Timestamp) -> str needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+fn take_report(at: Paths, mark: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
     // shortcut: assumes the root build folder is `build`, read it from the model when a project moves it.
     let dirs: Vec<str> = [std.path.join(at.project, "build/reports/configuration-cache")]
     while (try dirs.pop()).ok() is .Some(dir) {
@@ -183,8 +203,8 @@ fn take_report(at: Paths, mark: str, began: std.time.Timestamp) -> str needs { s
             let path = std.path.join(dir, e.name)
             if e.kind is .Dir {
                 dirs.push(move path)
-            } else if e.name.ends_with(".html") && std.sys.Fs.stat(path)?.modified.ns >= began.ns {
-                let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+            } else if e.name.ends_with(".html") {
+                let text = std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? [])
                 if text.contains(mark) {
                     std.sys.Fs.remove_tree(dir)?
                     return text
@@ -196,7 +216,7 @@ fn take_report(at: Paths, mark: str, began: std.time.Timestamp) -> str needs { s
 }
 
 /// The inputs listed in Gradle's configuration cache report, which embeds them as JSON.
-fn report_inputs(html: str) -> Vec<Input> needs { std.sys.Stdio } fails { Failed } {
+fn report_inputs(html: str, mark: str) -> Vec<Input> needs { std.sys.Stdio } fails { Failed } {
     let out: Vec<Input> = []
     try {
         let from = html.find("// begin-report-data")? + 20
@@ -225,7 +245,7 @@ fn report_inputs(html: str) -> Vec<Input> needs { std.sys.Stdio } fails { Failed
                     continue
                 }
             }
-            if name.starts_with("BLOODY_") { continue }
+            if name == mark { continue }
             let input = Input { kind: kind.clone(), name }
             if !out.contains(input) { out.push(move input) }
         }

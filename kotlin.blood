@@ -1,6 +1,6 @@
 namespace bloody
 
-/// One source file as last seen. `stamp` is its time and size, so an untouched file isn't read again.
+/// One source file as last seen. An untouched file has the same `stamp`, so it isn't read again.
 @derive(Eq, Show)
 pub struct Source {
     pub path: str
@@ -75,18 +75,15 @@ fn State.pending(old: State, now: State, changes: Changes) -> State {
     }
 }
 
-/// Marks files that were touched while the compiler ran, because it may have read either version. True if there are any.
-fn State.doubt_edited(mut s: State) -> bool needs { std.sys.Fs } {
-    let any = false
+/// Marks files that were touched while the compiler ran, because it may have read either version.
+fn State.doubt_edited(mut s: State) needs { std.sys.Fs } {
     for f in mut s.sources {
         if (file_stamp(f.path) ?? "") != f.stamp {
             // The stamp too, or the old one coming back would bring the unknown hash with it.
             f.stamp = UNKNOWN.clone()
             f.hash = UNKNOWN.clone()
-            any = true
         }
     }
-    any
 }
 
 /// Every Kotlin and Java file under `dirs`, sorted by path. Reuses the hashes in `old` where the stamp matches.
@@ -94,13 +91,13 @@ fn scan(dirs: [str], old: [Source]) -> Vec<Source> needs { std.sys.Fs } fails { 
     let known: Map<str, u64> = []
     for i in 0..old.len() { known.insert(old[i].path.clone(), i) }
     let out: Vec<Source> = []
-    let todo: Vec<str> = [d.clone() for d in dirs if std.sys.Fs.exists(d)?]
+    let todo: Vec<str> = [d.clone() for d in dirs if is_there(d)]
     while (try todo.pop()).ok() is .Some(dir) {
         for e in std.sys.Fs.list(dir)? {
             // Editors' lock files and macOS metadata, which Gradle's default excludes skip too.
             if e.name.starts_with(".#") || e.name.starts_with("._") { continue }
             let path = std.path.join(dir, e.name)
-            if is_dir(path, e.kind)? {
+            if is_dir(path, e.kind) {
                 todo.push(move path)
             } else if e.name.ends_with(".kt") || e.name.ends_with(".java") {
                 if path.contains("\n") || path.contains("\t") { fail Failed { message: "can't handle a tab or newline in a file name: $path" } }
@@ -120,7 +117,8 @@ fn scan(dirs: [str], old: [Source]) -> Vec<Source> needs { std.sys.Fs } fails { 
 
 fn file_stamp(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let st = target_stat(path)?
-    "${st.modified.ns}:${st.len}"
+    // The time of the last change to the file itself, because the other one can be set to anything.
+    "${st.changed.ns}:${st.modified.ns}:${st.inode}:${st.len}"
 }
 
 /// `Fs.stat` describes a symbolic link itself, which stays the same when the file behind it changes.
@@ -128,11 +126,13 @@ fn target_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.I
     std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
 }
 
-fn is_dir(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    match kind {
-        .Symlink => target_stat(path)?.kind is .Dir
-        _ => kind is .Dir
-    }
+/// False for a link to nothing, unlike `Fs.exists`.
+fn is_there(path: str) -> bool needs { std.sys.Fs } { (try target_stat(path)).ok() is .Some(_) }
+
+fn is_dir(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    if !(kind is .Symlink) { return kind is .Dir }
+    let .Some(st) = (try target_stat(path)).ok() else { return false }
+    st.kind is .Dir
 }
 
 /// Changes whenever a classpath entry's contents could have.
@@ -141,7 +141,7 @@ fn classpath_key(entries: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoE
     for root in entries {
         let todo: Vec<str> = [root.clone()]
         while (try todo.pop()).ok() is .Some(path) {
-            if !std.sys.Fs.exists(path)? { continue }
+            if !is_there(path) { continue }
             if target_stat(path)?.kind is .Dir {
                 for e in std.sys.Fs.list(path)? { todo.push(std.path.join(path, e.name)) }
             }
@@ -151,8 +151,11 @@ fn classpath_key(entries: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoE
     hex(std.hash.blake3(std.bytes.of_str(text)))
 }
 
-/// Compiles what changed since the last call. False when the code has errors, which are already printed.
-fn kotlin(at: Paths) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
+@derive(Copy)
+pub enum Outcome { Failed, Unchanged, Changed }
+
+/// Compiles what changed since the last call. `Failed` when the code has errors, which are already printed.
+fn kotlin(at: Paths) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
     let start = std.sys.Clock.now()
     let model = read_model(at)?
     let dir = std.path.join(at.state, "kotlin")
@@ -162,16 +165,13 @@ fn kotlin(at: Paths) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     let old = if std.sys.Fs.exists(classes)? { State.parse(std.sys.Fs.read_text(state_path) ?? "") } else { State.empty() }
     let worker = Worker.of(at, model)?
     let now = State {
-        args: hex(std.hash.blake3(std.bytes.of_str("${worker.key}\n${std.text.join(model.kotlin_args, "\n")}")))
+        args: hex(std.hash.blake3(std.bytes.of_str("${at.project}\n${worker.key}\n${std.text.join(model.kotlin_args, "\n")}")))
         classpath: classpath_key(model.classpath)?
         sources: scan(model.kotlin_dirs, old.sources)?
     }
     let changes = Changes.between(old.sources, now.sources)
     let full = old.args != now.args
-    if !full && old.classpath == now.classpath && changes.modified.len() == 0 && changes.removed.len() == 0 {
-        std.sys.Stdio.eprintln("kotlin: up to date, ${now.sources.len()} files (${since(start)} ms)")
-        return true
-    }
+    if !full && old.classpath == now.classpath && changes.modified.len() == 0 && changes.removed.len() == 0 { return .Unchanged }
 
     std.sys.Fs.make_dir_all(classes)?
     State.pending(old, now, changes).save(state_path)?
@@ -180,7 +180,7 @@ fn kotlin(at: Paths) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     for p in put { line(mut request, p.0, p.1) }
     if full { line(mut request, "full", "1") }
     for a in model.kotlin_args { line(mut request, "arg", a) }
-    let present = [p.clone() for p in model.classpath if std.sys.Fs.exists(p)?]
+    let present = [p.clone() for p in model.classpath if is_there(p)]
     line(mut request, "arg", "-classpath")
     line(mut request, "arg", std.text.join(present, ":"))
     for p in present { line(mut request, if p.starts_with(at.project) { "own" } else { "lib" }, p) }
@@ -191,18 +191,28 @@ fn kotlin(at: Paths) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
 
     let scanned = since(start)
     let ok = worker.ask(request)?
-    let edited = false
     if ok {
-        edited = now.doubt_edited()
+        now.doubt_edited()
         now.save(state_path)?
     }
     let what = if full { "everything" } else { "${changes.modified.len()} changed, ${changes.removed.len()} removed" }
     std.sys.Stdio.eprintln("kotlin: $what of ${now.sources.len()} files, ${if ok { "ok" } else { "failed" }} (${since(start)} ms, $scanned ms before the compiler)")
-    if edited {
-        std.sys.Stdio.eprintln("kotlin: source files changed in the meantime, so once more")
-        return kotlin(at)?
+    if ok { .Changed } else { .Failed }
+}
+
+/// Compiles until nothing is left to do, because files can change while this runs. False when the code has errors.
+fn build(at: Paths) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Failed } {
+    let start = std.sys.Clock.now()
+    let worked = false
+    while true {
+        match kotlin(at)? {
+            .Failed => return false
+            .Changed => { worked = true }
+            .Unchanged => break
+        }
     }
-    ok
+    if !worked { std.sys.Stdio.eprintln("kotlin: up to date (${since(start)} ms)") }
+    true
 }
 
 fn line(mut out: std.bytes.Bytes, key: str, value: str) {

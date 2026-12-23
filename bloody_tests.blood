@@ -82,6 +82,7 @@ test "a file or folder behind a link counts as changed when its target does" {
         std.sys.write_text("$shared/more/B.kt", "one")?
         std.sys.Fs.symlink("$shared/A.kt", "$s/A.kt")?
         std.sys.Fs.symlink("$shared/more", "$s/more")?
+        std.sys.Fs.symlink("$shared/nothing", "$s/README.md")?
         let first = scan([s.clone()], [])?
         let key = classpath_key(["$s/A.kt"])?
         assert first.len() == 2
@@ -89,6 +90,15 @@ test "a file or folder behind a link counts as changed when its target does" {
         std.sys.write_text("$shared/more/B.kt", "longer")?
         assert Changes.between(first, scan([s.clone()], first)?).modified == ["$s/A.kt", "$s/more/B.kt"]
         assert classpath_key(["$s/A.kt"])? != key
+
+        // The link points elsewhere, to a file of the same size and age.
+        std.sys.write_text("$shared/C.kt", "LONGER")?
+        let time = std.sys.FileTime.At { value: std.time.Timestamp { ns: 1 } }
+        for f in ["A", "C"] { std.sys.Fs.set_times("$shared/$f.kt", time, time)? }
+        let second = scan([s.clone()], [])?
+        std.sys.Fs.remove("$s/A.kt")?
+        std.sys.Fs.symlink("$shared/C.kt", "$s/A.kt")?
+        assert Changes.between(second, scan([s.clone()], second)?).modified == ["$s/A.kt"]
     }
 }
 
@@ -105,12 +115,11 @@ test "scan skips the files Gradle's default excludes do" {
 test "sync reads its own report, not a newer one from another build" {
     provide { std.sys.MemFs } {
         let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
-        let began = std.time.Timestamp { ns: 0 }
         for name in ["mine", "other"] { std.sys.Fs.make_dir_all("/p/build/reports/configuration-cache/key/$name")? }
         std.sys.write_text("/p/build/reports/configuration-cache/key/mine/r.html", "has BLOODY_1")?
         std.sys.write_text("/p/build/reports/configuration-cache/key/other/r.html", "has BLOODY_2")?
-        assert take_report(at, "BLOODY_1", began)? == "has BLOODY_1"
-        assert (try take_report(at, "BLOODY_1", began)).ok() is .None
+        assert take_report(at, "BLOODY_1")? == "has BLOODY_1"
+        assert (try take_report(at, "BLOODY_1")).ok() is .None
         assert std.sys.Fs.exists("/p/build/reports/configuration-cache/key/other/r.html")?
     }
 }
@@ -118,9 +127,9 @@ test "sync reads its own report, not a newer one from another build" {
 test "report inputs keep files, entries and variables, once each" {
     provide { std.sys.Stdio.Null } {
         let row = r#"{"trace":[],"input":[{"text":"file "},{"name":"a.properties"}]}"#
-        let rest = r#"{"trace":[],"input":[{"text":"environment variable "},{"name":"CI"}]},{"trace":[],"input":[{"text":"file system entry "},{"name":"l.properties"}]},{"trace":[],"input":[{"text":"Gradle property "},{"name":"p"}]},{"trace":[]}]}"#
+        let rest = r#"{"trace":[],"input":[{"text":"environment variable "},{"name":"CI"}]},{"trace":[],"input":[{"text":"file system entry "},{"name":"l.properties"}]},{"trace":[],"input":[{"text":"environment variable "},{"name":"BLOODY_1"}]},{"trace":[],"input":[{"text":"Gradle property "},{"name":"p"}]},{"trace":[]}]}"#
         let html = "x // begin-report-data {\"diagnostics\":[$row,$row,$rest // end-report-data y"
-        assert report_inputs(html)? == [Input { kind: "file", name: "a.properties" }, Input { kind: "env", name: "CI" }, Input { kind: "entry", name: "l.properties" }]
+        assert report_inputs(html, "BLOODY_1")? == [Input { kind: "file", name: "a.properties" }, Input { kind: "env", name: "CI" }, Input { kind: "entry", name: "l.properties" }]
     }
 }
 
@@ -131,11 +140,12 @@ test "a sync goes stale when a file, variable or missing file changes" {
         std.sys.write_text("/p/build.gradle.kts", "one")?
         std.sys.Env.Test.set("DSN", "secret")
         let inputs = [Input { kind: "file", name: "build.gradle.kts" }, Input { kind: "env", name: "DSN" }, Input { kind: "envs", name: "ORG_GRADLE_PROJECT_" }, Input { kind: "file", name: "local.properties" }]
-        let text = ""
-        for i in inputs { text.push("${i.kind}\t${i.name}\t${fingerprint(at, i)?}\n") }
+        let text = "/p\n${fingerprints(at, inputs)?}"
         assert !is_synced(at)?
         std.sys.write_text(inputs_path(at), text)?
         assert is_synced(at)?
+        let copy = Paths { project: "/copy", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
+        assert !is_synced(copy)?
         assert !text.contains("secret")
 
         std.sys.write_text("/p/build.gradle.kts", "two")?
@@ -151,6 +161,14 @@ test "a sync goes stale when a file, variable or missing file changes" {
         assert is_synced(at)?
         std.sys.write_text("/p/local.properties", "")?
         assert !is_synced(at)?
+
+        let entry = Input { kind: "entry", name: "/p/marker" }
+        let absent = fingerprint(at, entry)?
+        std.sys.write_text("/p/marker", "")?
+        let file = fingerprint(at, entry)?
+        std.sys.Fs.remove("/p/marker")?
+        std.sys.Fs.make_dir_all("/p/marker")?
+        assert absent != file && file != fingerprint(at, entry)?
 
         std.sys.Fs.make_dir_all("/p/libs/sub")?
         let tree = Input { kind: "tree", name: "/p/libs" }
