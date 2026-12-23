@@ -1,6 +1,6 @@
 // Writes what `bloody` needs to know about one Android variant to a JSON file.
 // Usage: gradlew -I export.init.gradle -Pbloody.variant=V -Pbloody.out=FILE bloodyExport
-// `-Pbloody.base=DIR bloodyBase` instead makes the variant's APK without the app's own code, which `bloody` then adds.
+// `-Pbloody.base=DIR bloodyBase` instead makes the variant's APK without the app's own code and resources, which `bloody` then adds.
 import groovy.json.JsonOutput
 
 def props = gradle.startParameter.projectProperties
@@ -53,6 +53,11 @@ gradle.projectsEvaluated {
     def ktProvider = app.tasks.named("compile${cap}Kotlin")
     def kspProvider = app.tasks.names.contains("ksp${cap}Kotlin".toString()) ? app.tasks.named("ksp${cap}Kotlin") : null
 
+    // The jars with `R`: the one that the app's code is compiled with, and the one that ends up in the APK.
+    def link = app.tasks.named("process${cap}Resources")
+    def compileR = app.tasks.names.contains("generate${cap}RFile".toString()) ? app.tasks.named("generate${cap}RFile") : link
+    def rJar = { it.get().getRClassOutputJar().get().asFile }
+
     def seen = [] as LinkedHashSet
     def visit
     visit = { task -> if (seen.add(task)) task.taskDependencies.getDependencies(task).each { visit(it) } }
@@ -75,7 +80,10 @@ gradle.projectsEvaluated {
             def ksp = kspProvider?.get()?.kspConfig
             if (ksp?.processorClasspath?.empty || !kspProvider?.get()?.enabled) ksp = null
             def gradleKsp = ksp ? ksp.outputBaseDir.get().asFile.path + '/' : null
-            def ours = { path -> ksp && path.startsWith(gradleKsp) ? props['bloody.ksp'] + '/' + path.substring(gradleKsp.length()) : path }
+            def ours = { path ->
+                if (path == rJar(compileR).path) return props['bloody.res'] + '/compile-R.jar'
+                ksp && path.startsWith(gradleKsp) ? props['bloody.ksp'] + '/' + path.substring(gradleKsp.length()) : path
+            }
             def cl = kt.class.classLoader
             def ctx = cl.loadClass('org.jetbrains.kotlin.gradle.plugin.KotlinCompilerArgumentsProducer$CreateCompilerArgumentsContext').Companion.default
             def argsObj = kt.createCompilerArguments(ctx)
@@ -213,6 +221,10 @@ gradle.projectsEvaluated {
         t.dependsOn(pkg)
         t.dependsOn { visit(app.tasks.named("assemble$cap").get()); [] }
         t.doLast {
+            // A worker may still be writing for a build that was killed.
+            new RandomAccessFile(new File(base.parentFile, 'worker.lock'), 'rw').withCloseable { it.channel.lock() }
+            // From here on the last base is no longer complete, and this is how `bloody` can tell.
+            new File(base, 'setup').delete()
             def lines = []
             def unsupported = []
             def dex = dexBuilder.get()
@@ -231,9 +243,20 @@ gradle.projectsEvaluated {
             def apks = pkg.get().outputDirectory.get().asFile.listFiles().findAll { it.name.endsWith('.apk') }
             if (apks.size() != 1) unsupported << 'more than one APK for a variant'
 
-            // The rest of the app's own classes, such as `R` and `BuildConfig`. Copied, because Gradle may write new ones at any time.
+            // `bloody` replaces these when a resource changes.
+            def res = new File(props['bloody.res'])
+            res.mkdirs()
+            def ap = link.get().linkedResourcesOutputDir.get().asFile.listFiles().find { it.name.endsWith('.ap_') }
+            ['compile-R.jar': rJar(compileR), 'R.jar': rJar(link), 'linked.ap_': ap].each { name, f ->
+                def to = new File(res, name)
+                // Whatever uses an unchanged one shouldn't have to do its work again.
+                if (!to.exists() || to.bytes != f.bytes) to.bytes = f.bytes
+            }
+            lines << "set\tclasses=$res/R.jar" << "set\tresources=$res/linked.ap_"
+
+            // The rest of the app's own classes, such as `BuildConfig`. Copied, because Gradle may write new ones at any time.
             new File(base, 'classes').deleteDir()
-            def rest = classes.findAll { it.exists() && !under(it, gradleCode()) }
+            def rest = classes.findAll { it.exists() && !under(it, gradleCode()) } - rJar(link)
             rest.eachWithIndex { f, i ->
                 def copy = new File(base, "classes/$i" + (f.directory ? '' : '.jar'))
                 app.copy { from(f); into(f.directory ? copy : copy.parentFile); if (!f.directory) rename { copy.name } }
@@ -241,26 +264,93 @@ gradle.projectsEvaluated {
             }
             lines << "set\tbase=$base/app.apk"
             app.copy { from(apks[0]); into(base); rename { 'app.apk' } }
+            def zip = v.class.classLoader.loadClass('com.android.zipflinger.ZipArchive').getConstructor(java.nio.file.Path).newInstance(new File(base, 'app.apk').toPath())
+            new java.util.zip.ZipFile(ap).withCloseable { it.entries().each { e -> zip.delete(e.name) } }
+            zip.close()
             lines << "set\tmin=${params.minSdkVersion.get()}"
             lines << "set\tmodeling=${params.enableApiModeling.get()}"
-            def res = app.tasks.named("merge${cap}JavaResource").get()
-            res.excludes.get().each { lines << "set\texclude=$it" }
+            app.tasks.named("merge${cap}JavaResource").get().excludes.get().each { lines << "set\texclude=$it" }
             lines << "set\tkeystore=${key.storeFile.orNull}"
             lines << "set\talias=${key.keyAlias.orNull}"
             lines << "set\tv3=${schemes.enableV3Signing}"
 
             // Everything the tasks above read that no other task made. Library downloads never change.
-            def found = [] as TreeSet
+            def seenFiles = [] as Set
             def everything = new org.gradle.api.internal.file.FileCollectionStructureVisitor() {
-                void visitCollection(org.gradle.api.internal.file.FileCollectionInternal.Source source, Iterable<File> contents) { found.addAll(contents as List) }
-                void visitFileTree(File folder, org.gradle.api.tasks.util.PatternSet patterns, org.gradle.api.internal.file.FileTreeInternal tree) { found << folder }
-                void visitFileTreeBackedByFile(File file, org.gradle.api.internal.file.FileTreeInternal tree, org.gradle.api.internal.file.collections.FileSystemMirroringFileTree source) { found << file }
+                void visitCollection(org.gradle.api.internal.file.FileCollectionInternal.Source source, Iterable<File> contents) { seenFiles.addAll(contents as List) }
+                void visitFileTree(File folder, org.gradle.api.tasks.util.PatternSet patterns, org.gradle.api.internal.file.FileTreeInternal tree) { seenFiles << folder }
+                void visitFileTreeBackedByFile(File file, org.gradle.api.internal.file.FileTreeInternal tree, org.gradle.api.internal.file.collections.FileSystemMirroringFileTree source) { seenFiles << file }
             }
-            def code = [ktProvider, kspProvider, dexBuilder, mergeProjectDex, app.tasks.named("compile${cap}JavaWithJavac")]
-            (seen - code.findAll()*.get()).each { it.inputs.files.visitStructure(everything) }
-            app.android.sourceSets.findAll { !(it.name =~ /^(androidTest|test)/) }.each { s -> found.addAll(s.res.srcDirs + s.assets.srcDirs + s.jniLibs.srcDirs + s.resources.srcDirs + s.manifest.srcFile) }
+            def reads = { task ->
+                seenFiles.clear()
+                task.inputs.files.visitStructure(everything)
+                seenFiles as List
+            }
+            def named = { names -> names.findAll { app.tasks.names.contains(it.toString()) }.collect { app.tasks.named(it).get() } }
+            // These read the resources themselves, and the next ones only what is made of those.
+            def readers = named(["merge${cap}Resources", "package${cap}Resources", "generate${cap}Resources", "map${cap}SourceSetPaths"])
+            def makers = readers + named(["parse${cap}LocalResources", "generate${cap}RFile", "process${cap}Resources"])
+            def parts = makers.collectMany { it.outputs.files.files }
+            def code = [ktProvider, kspProvider, dexBuilder, mergeProjectDex, app.tasks.named("compile${cap}JavaWithJavac")].findAll()*.get()
+            def slow = []
+            def found = [] as TreeSet
+            // The navigation task claims whole folders, but only looks at the graphs in them, which are added below.
+            (seen - code - readers - named(["process${cap}NavigationResources"])).each { task ->
+                def input = reads(task)
+                found.addAll(input)
+                if (!(task in makers) && task != pkg.get() && input.any { under(it, parts) }) slow << "$task.path"
+            }
+            def resFolders = [] as TreeSet
+            app.android.sourceSets.findAll { !(it.name =~ /^(androidTest|test)/) }.each { s ->
+                resFolders.addAll(s.res.srcDirs)
+                found.addAll(s.assets.srcDirs + s.jniLibs.srcDirs + s.resources.srcDirs + s.manifest.srcFile)
+            }
+
+            // How to make the resources without Gradle, or why that wouldn't work.
+            def recipe = []
+            try {
+                def merge = app.tasks.named("merge${cap}Resources").get()
+                def l = link.get()
+                // shortcut: these leave every edit to a resource to Gradle, support the ones that real projects turn out to need.
+                if (merge.dataBindingEnabled.get() || merge.viewBindingEnabled.get()) slow << 'view or data binding'
+                if (merge.aaptEnv.present) slow << 'ANDROID_AAPT_IGNORE'
+                if (app.providers.gradleProperty('android.precompileDependenciesResources').orNull?.equalsIgnoreCase('false')) slow << 'android.precompileDependenciesResources=false'
+                if (!merge.resourcesComputer.validateEnabled.get()) slow << 'turning off the checks of resources'
+                if (l.useStableIds.get()) slow << 'stable resource IDs'
+                if (l.navigationUpdatedFolder.asFileTree.files) slow << 'navigation graphs'
+                if (compileR.is(link) || !compileR.get().nonTransitiveRClass.get()) slow << 'android.nonTransitiveRClass=false'
+
+                def sets = merge.resourcesComputer.compute(true, null, merge.renderscriptGeneratedResDir)
+                resFolders.addAll(sets.findAll { !it.fromDependency }.collectMany { it.sourceFiles })
+                recipe.addAll(sets.collect { 'folders=' + ([it.configName, it.fromDependency] + it.sourceFiles).join('\t') })
+                def cl = merge.class.classLoader
+                def aapt = { cl.loadClass("com.android.builder.internal.aapt.$it") }
+                def config = aapt('AaptPackageConfig$Builder').getConstructor().newInstance()
+                    .setManifestFile(new File(l.manifestFiles.get().asFile, 'AndroidManifest.xml'))
+                    .setOptions(aapt('AaptOptions').getConstructor(Collection, List).newInstance(l.noCompress.orNull, l.aaptAdditionalParameters.orNull))
+                    .setCustomPackageForR(l.namespace.get()).setComponentType(l.componentType.get())
+                    .setResourceOutputApk(new File(res, 'new/linked.ap_')).setSymbolOutputDir(new File(res, 'new'))
+                    .setAndroidJarPath(l.androidJarInput.androidJar.get().path).setImports(l.sharedLibraryDependencies.files)
+                    .setResourceConfigs(l.resourceConfigs.get()).setLocaleFilters(l.localeFilters.get()).setPseudoLocalesEnabled(l.pseudoLocalesEnabled.get())
+                    .addResourceDirectories(l.compiledDependenciesResources.files.toList().reverse()).build()
+                recipe.addAll(aapt('v2.AaptV2CommandBuilder').makeLinkCommand(config).collect { "link=$it" })
+                recipe << "aapt2=${l.aapt2.aapt2DaemonBuildService.get().getAapt2ExecutablePath(l.aapt2)}"
+                recipe.addAll(l.dependenciesFileCollection.files.collect { "symbols=$it" })
+                recipe << "platform=${compileR.get().platformAttrRTxt.singleFile}"
+                recipe << "package=${l.namespace.get()}" << "min=${merge.minSdk.get()}" << "final=${l.useFinalIds.get()}"
+                recipe << "crunch=$merge.crunchPng" << "pseudo=${merge.pseudoLocalesEnabled.get()}"
+                recipe.addAll(cl.loadClass('com.android.ide.common.resources.ResourceMerger').classLoader.URLs.collect { "tool=${new File(it.toURI())}" })
+            } catch (Exception | LinkageError e) {
+                slow << "this version of the Android plugin ($e)"
+            }
+            found.addAll(resFolders.collect { new File(it, 'navigation') })
+            if (slow) found.addAll(readers.collectMany { reads(it) })
+
             def made = seen.collectMany { it.outputs.files.files } + new File(gradle.gradleUserHomeDir, 'caches')
             new File(base, 'inputs').text = found.findAll { !under(it, made) }.join('\n')
+            new File(base, 'folders').text = resFolders.findAll { !under(it, made) }.join('\n')
+            new File(base, 'resources').text = slow ? '' : recipe.collect { "set\t$it\n" }.join('')
+            new File(base, 'slow').text = slow.join('; ')
             new File(base, 'jars').text = jars()
             new File(base, 'unsupported').text = unsupported.join('; ')
             new File(base, 'setup').text = lines.collect { it + '\n' }.join('')

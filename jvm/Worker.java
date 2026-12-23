@@ -15,6 +15,7 @@ import com.android.tools.r8.origin.Origin;
 import com.android.tools.r8.origin.PathOrigin;
 import com.android.zipflinger.BytesSource;
 import com.android.zipflinger.ZipArchive;
+import com.android.zipflinger.ZipSource;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.ByteArrayOutputStream;
@@ -29,7 +30,9 @@ import java.net.StandardProtocolFamily;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.net.UnixDomainSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
@@ -40,6 +43,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.PathMatcher;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.MessageDigest;
@@ -60,6 +64,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.Deflater;
 import java.util.zip.ZipFile;
+import javax.tools.ToolProvider;
 import org.jetbrains.kotlin.buildtools.api.BaseIncrementalCompilationConfiguration;
 import org.jetbrains.kotlin.buildtools.api.CompilationResult;
 import org.jetbrains.kotlin.buildtools.api.KotlinLogger;
@@ -110,9 +115,21 @@ public final class Worker {
         BufferedWriter out = new BufferedWriter(Channels.newWriter(client, StandardCharsets.UTF_8));
         Request request = Request.read(in);
         if (request == null) return;
+        // A build that was killed can leave a worker behind that is still writing. So the next one waits for it here, and what
+        // a killed build still had in the queue is dropped.
+        try (var file = FileChannel.open(request.lock, StandardOpenOption.CREATE, StandardOpenOption.WRITE); var lock = file.lock()) {
+            client.configureBlocking(false);
+            if (client.read(ByteBuffer.allocate(1)) < 0) return;
+            client.configureBlocking(true);
+            answer(kotlin, request, out);
+        }
+    }
+
+    static void answer(KotlinToolchains kotlin, Request request, BufferedWriter out) throws IOException {
         boolean ok = false;
         try {
-            if (request.settings.containsKey("base")) ok = pack(request, out);
+            if (request.settings.containsKey("link")) ok = resources(request, out);
+            else if (request.settings.containsKey("base")) ok = pack(request, out);
             else ok = request.ksp.isEmpty() ? compile(kotlin, request, out) : generate(request, out);
         } catch (Exception | LinkageError e) {
             e.printStackTrace();
@@ -124,7 +141,7 @@ public final class Worker {
     }
 
     static final class Request {
-        Path dest, work;
+        Path dest, work, lock;
         boolean full;
         final List<String> args = new ArrayList<>();
         final List<Path> sources = new ArrayList<>();
@@ -135,7 +152,7 @@ public final class Worker {
         final List<File> ksp = new ArrayList<>();
         final List<File> processors = new ArrayList<>();
         final List<String> excluded = new ArrayList<>();
-        /** Values for the setters of KSP's configuration, or for {@link Worker#pack}, by name. */
+        /** Values for the setters of KSP's configuration, or for {@link Worker#pack} or {@code Resources}, by name. */
         final Map<String, List<String>> settings = new LinkedHashMap<>();
 
         String setting(String name) {
@@ -156,6 +173,7 @@ public final class Worker {
                 switch (line.substring(0, Math.max(tab, 0))) {
                     case "dest" -> r.dest = Path.of(value);
                     case "work" -> r.work = Path.of(value);
+                    case "lock" -> r.lock = Path.of(value);
                     case "full" -> r.full = true;
                     case "arg" -> r.args.add(value);
                     case "src" -> r.sources.add(Path.of(value));
@@ -306,6 +324,42 @@ public final class Worker {
     /** The number of dex files the app's own classes are spread over, so that a change only redoes one of them. */
     static final int GROUPS = 16;
 
+    /** The last version of the Android plugin that {@code Resources} was compiled for, and that code. */
+    static List<String> tools;
+    static Method makeResources;
+
+    static boolean resources(Request r, BufferedWriter out) throws Exception {
+        try {
+            // A folder of its own, because an `aapt2` whose worker was killed can still be writing to the last one.
+            try (var files = Files.list(r.dest)) {
+                for (Path old : files.filter(Files::isDirectory).toList()) delete(old);
+            }
+            Path work = Files.createTempDirectory(r.dest, "new");
+            if (!r.settings.get("tool").equals(tools)) {
+                // Compiled here, because a version of the plugin that this code doesn't fit must not break anything else.
+                Path classes = Files.createDirectories(work.resolve("code"));
+                String jars = String.join(File.pathSeparator, r.settings.get("tool"));
+                if (ToolProvider.getSystemJavaCompiler().run(null, System.err, System.err, "-nowarn", "-proc:none", "-cp", jars, "-d", classes.toString(), r.setting("code")) != 0) {
+                    throw new IOException("bloody doesn't know this version of the Android plugin");
+                }
+                List<File> all = new ArrayList<>(r.settings.get("tool").stream().map(File::new).toList());
+                all.add(classes.toFile());
+                ClassLoader loader = new URLClassLoader(urls(all), ClassLoader.getPlatformClassLoader());
+                // All of them now, because the next request deletes the files.
+                for (String name : files(classes).keySet()) loader.loadClass(name.replace(".class", ""));
+                makeResources = loader.loadClass("Resources").getMethod("make", Map.class, Path.class, Path.class);
+                tools = r.settings.get("tool");
+            }
+            makeResources.invoke(null, r.settings, work, r.dest);
+            return true;
+        } catch (Exception | LinkageError e) {
+            e.printStackTrace();
+            Throwable cause = e instanceof InvocationTargetException ? e.getCause() : e;
+            out.write("resources: " + String.valueOf(cause.getMessage()).lines().findFirst().orElse("") + "\n");
+            return false;
+        }
+    }
+
     /** Turns the app's classes into dex files, adds those to the APK that Gradle made without them, and signs it. */
     static boolean pack(Request r, BufferedWriter out) throws Exception {
         // Read the way Android's packaging does it: `META-INF/*` means the one at the top.
@@ -359,11 +413,19 @@ public final class Worker {
         Files.copy(Path.of(r.setting("base")), apk, StandardCopyOption.REPLACE_EXISTING);
         KeyStore store = KeyStore.getInstance(new File(r.setting("keystore")), DEBUG_PASSWORD);
         var key = (KeyStore.PrivateKeyEntry) store.getEntry(r.setting("alias"), new KeyStore.PasswordProtection(DEBUG_PASSWORD));
-        Set<String> taken = ZipArchive.listEntries(apk).keySet();
+        Set<String> taken = new HashSet<>(ZipArchive.listEntries(apk).keySet());
         try (SignedApk zip = new SignedApk(apk.toFile(), new SignedApkOptions.Builder()
                 .setName("CERT").setPrivateKey(key.getPrivateKey()).setCertificates(List.of((X509Certificate) key.getCertificate()))
                 .setV1Enabled(false).setV2Enabled(true).setV3Enabled(r.setting("v3").equals("true"))
                 .setMinSdkVersion(Integer.parseInt(r.setting("min"))).setExecutor(RunnablesExecutor.MULTI_THREADED).build())) {
+            ZipSource resources = new ZipSource(Path.of(r.setting("resources")));
+            for (var entry : resources.entries().values()) {
+                String name = entry.getName();
+                if (!taken.add(name)) throw new IOException("both the app and a library have a file " + name);
+                // Android needs uncompressed ones aligned.
+                resources.select(name, name, ZipSource.COMPRESSION_NO_CHANGE, entry.isCompressed() ? 0 : 4);
+            }
+            zip.add(resources);
             int number = 1;
             for (Path dex : dexes) {
                 String name;

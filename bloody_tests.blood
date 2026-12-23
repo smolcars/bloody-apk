@@ -251,15 +251,22 @@ test "a sync goes stale when a file, variable or missing file changes" {
         let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
         std.sys.Fs.make_dir_all("/p/s")?
         std.sys.write_text("/p/build.gradle.kts", "one")?
+        for jvm in ["/j", "/other"] {
+            std.sys.Fs.make_dir_all(jvm)?
+            std.sys.write_text("$jvm/export.init.gradle", "script")?
+        }
         std.sys.Env.Test.set("DSN", "secret")
         let inputs = [Input { kind: "file", name: "build.gradle.kts" }, Input { kind: "env", name: "DSN" }, Input { kind: "envs", name: "ORG_GRADLE_PROJECT_" }, Input { kind: "file", name: "local.properties" }]
-        let text = "${sync_head(at)}\n${fingerprints(at, inputs)?}"
+        let text = "${sync_head(at)?}\n${fingerprints(at, inputs)?}"
         assert !is_synced(at)?
         std.sys.write_text(inputs_path(at), text)?
         assert is_synced(at)?
         let copy = Paths { project: "/copy", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
         assert !is_synced(copy)?
         assert !is_synced(Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/other" })?
+        std.sys.write_text("/j/export.init.gradle", "newer script")?
+        assert !is_synced(at)?
+        std.sys.write_text("/j/export.init.gradle", "script")?
         assert !text.contains("secret")
 
         std.sys.write_text("/p/build.gradle.kts", "two")?
@@ -318,4 +325,31 @@ test "only what is inside function bodies can change without running KSP again" 
     }
     // The type comes from the code, or could because of a contract.
     for text in ["import kotlin.contracts.contract as c\nfun a() { c { returns() implies b } }", "fun a() = b { 1 }", "val a get() = run { 1 }", "val a by lazy { 1 }"] { assert shape(text) == text }
+}
+
+test "resources go stale with their folders and with the base, unless Gradle makes them" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let at = Paths { project: "/p", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
+        for dir in ["/p/s/base", "/p/s/res", "/p/res/values"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/p/res/values/s.xml", "one")?
+        std.sys.write_text(base_path(at, "folders"), "/p/res")?
+        std.sys.write_text(base_path(at, "inputs.txt"), "base")?
+        std.sys.write_text(base_path(at, "resources"), "set\tlink=-I\n")?
+        assert !has_resources(at)?
+        let list = "${hash_of("base")}\n${fingerprints(at, stamps_in(at, "folders")?)?}"
+        std.sys.write_text(res_path(at, "inputs.txt"), list)?
+        assert has_resources(at)?
+        std.sys.write_text("/p/res/values/new.xml", "two")?
+        assert !has_resources(at)?
+        std.sys.Fs.remove("/p/res/values/new.xml")?
+        assert has_resources(at)?
+        std.sys.write_text(base_path(at, "inputs.txt"), "other base")?
+        assert !has_resources(at)?
+        std.sys.write_text(base_path(at, "resources"), "")?
+        assert has_resources(at)?
+        let key = setup_key(at)
+        std.sys.Fs.make_dir_all("/j")?
+        std.sys.write_text("/j/Resources.java", "newer")?
+        assert setup_key(at) != key
+    }
 }

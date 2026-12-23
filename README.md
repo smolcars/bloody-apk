@@ -11,7 +11,7 @@
 ## What it is
 
 You keep your project as it is, Gradle files included. bloody asks Gradle once how your app is set up, then does the
-building itself. It asks again when a build file or a resource changes.
+building itself. It asks again when a build file or the manifest changes.
 
 It has one job: getting your code onto your phone as quickly as possible. It doesn't replace everything Gradle can do,
 such as custom build steps and the ones plugins add. If your project needs something bloody doesn't support, it stops
@@ -25,7 +25,8 @@ and tells you why, so you never get a wrong build.
 | Generate code with KSP | ✅ Works |
 | Compile Kotlin, only what changed | ✅ Works |
 | Turn compiled code into an APK, sign and install it | ✅ Works for debug builds |
-| Resources and manifest | Gradle still does these |
+| Build the resources: texts, layouts, images | ✅ Works, but Gradle still does it for some apps, such as those with view binding or navigation graphs |
+| Manifest | Gradle still does this |
 | Java code | Not started |
 | Apps with more than one module | Not started |
 | Release builds | Not started |
@@ -41,9 +42,10 @@ From an edit to a finished APK of noah (446 Kotlin files) on an M4 Mac, with bot
 |---|---|---|
 | Nothing changed | 0.01 s | 0.6 s |
 | One line changed inside a function | 0.5 s | 2.0 s |
+| One text changed in a resource file | 0.8 s | 1.2 s |
 
 Running KSP and compiling all of the Kotlin takes about as long as with Gradle (17 s and 18 s), because both use the same
-compiler. An edit to a resource isn't faster yet either, because Gradle still handles those.
+compiler.
 
 The APK has the same files and the same code as Gradle's. Only the packing differs: bloody spreads the code over the dex
 files in another way and doesn't compress it, which makes the APK a bit larger.
@@ -72,9 +74,12 @@ bloody keeps its files in your project's `.gradle/bloody` folder and in `~/.bloo
 - `sync.blood` asks Gradle for the setup, using `jvm/export.init.gradle`, and remembers everything that setup depends on.
 - `kotlin.blood` works out which source files changed.
 - `shape.blood` ignores edits inside functions when it decides whether KSP has to run, because KSP can't see those.
-- `apk.blood` lets Gradle make an APK without your code whenever a resource or the manifest changes, and adds the code to it.
+- `apk.blood` lets Gradle make an APK without your code and resources whenever something else in it changes, such as the
+  manifest, and adds the code and resources to it.
 - `worker.blood` hands the work to `jvm/Worker.java`, which keeps KSP, the Kotlin compiler and Android's own tools loaded
   between builds. It quits after an hour without work.
+- `jvm/Resources.java` builds the resources with the Android Gradle Plugin's own code. Each time Gradle makes the APK above,
+  it makes them too, and bloody only uses its own if both are the same.
 
 ## License
 

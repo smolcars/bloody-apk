@@ -82,7 +82,7 @@ fn sync(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
     if setup_touched(at, inputs, began) || gone || !same {
         fail Failed { message: "the project's setup changed while Gradle was reading it; run it again" }
     }
-    std.sys.Fs.write_atomic(inputs_path(at), std.bytes.of_str("${sync_head(at)}\n$setup$stamps"))?
+    std.sys.Fs.write_atomic(inputs_path(at), std.bytes.of_str("${sync_head(at)?}\n$setup$stamps"))?
 
     std.sys.Stdio.eprintln("sync: ${model.application_id} ${model.version_name}, ${model.libraries.len()} libraries, ${scanned.len()} source files, ${inputs.len()} inputs tracked (${since(start)} ms)")
     for u in model.unfinished { std.sys.Stdio.eprintln("sync: a custom task generates some of the $u, so that list is incomplete") }
@@ -163,11 +163,15 @@ fn touched_since(path: str, time: std.time.Timestamp, deep: bool = true) -> bool
 }
 
 /// Whose sync it is. A copied project brings its files along, with paths into the original, and so may another copy of bloody.
-fn sync_head(at: Paths) -> str { "${at.project} ${at.jvm}" }
+/// Another version of it may need other answers from Gradle.
+fn sync_head(at: Paths) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script = std.path.join(at.jvm, "export.init.gradle")
+    "${at.project} $script ${hex(std.hash.blake3(std.sys.Fs.read(script)?))}"
+}
 
 /// Whether every input still looks the way it did at the last sync.
 fn is_synced(at: Paths) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    unchanged(at, inputs_path(at), sync_head(at))?
+    unchanged(at, inputs_path(at), sync_head(at)?)?
 }
 
 /// Whether the inputs saved in `list` still look the same, if it starts with `head`.
@@ -187,7 +191,7 @@ fn saved_inputs(text: str) -> Vec<Input> {
 fn gradle(at: Paths, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, Failed } {
     let cmd = std.sys.command(std.path.join(at.project, "gradlew"))
     cmd.cwd = at.project.clone()
-    cmd.args = ["-I", std.path.join(at.jvm, "export.init.gradle"), "-Pbloody.variant=${at.variant}", "-Pbloody.out=${model_path(at)}", "-Pbloody.ksp=${ksp_out(at)}", "-Pbloody.build=${std.path.join(at.state, "build")}", "--project-cache-dir", std.path.join(at.state, "gradle"), "--console=plain", "--quiet"]
+    cmd.args = ["-I", std.path.join(at.jvm, "export.init.gradle"), "-Pbloody.variant=${at.variant}", "-Pbloody.out=${model_path(at)}", "-Pbloody.ksp=${ksp_out(at)}", "-Pbloody.res=${std.path.join(at.state, "res")}", "-Pbloody.build=${std.path.join(at.state, "build")}", "--project-cache-dir", std.path.join(at.state, "gradle"), "--console=plain", "--quiet"]
     cmd.args.append_move(args.clone())
     let _ = std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { output } => fail Failed { message: "Gradle failed\n${output.stdout}${output.stderr}" }

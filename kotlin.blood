@@ -269,7 +269,7 @@ fn kotlin_step(at: Paths, model: Model, worker: Worker) -> Step needs { std.sys.
     // Kotlin misses code that only calls a class by its full name, without an import, when a library changes or drops that class.
     // Gradle has the same gap. So the compiler only gets to compare the app's own `R`.
     // shortcut: any other change to the classpath recompiles everything, compare the libraries' classes here if that gets slow.
-    let own = [p.clone() for p in present if p.starts_with("${at.state}/build/")]
+    let own = [p.clone() for p in present if p == res_path(at, "compile-R.jar")]
     let libraries = [p.clone() for p in present if !own.contains(p)]
     for p in own { lines.push("own\t$p") }
     let dirs = model.kotlin_dirs.clone()
@@ -295,17 +295,18 @@ fn build(at: Paths, apk: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.
     // Until nothing is left to do, because files and the setup can change while this runs.
     while true {
         if !is_synced(at)? { sync(at)? }
-        // `R` comes with it.
         if !has_base(at)? { make_base(at)? }
         let model = read_model(at)?
         let worker = Worker.of(at, model)?
+        // `R` comes with them. When this fails, Gradle knows better why, or manages.
+        if !has_resources(at)? && !make_resources(at, worker, hash_of(read_own(base_path(at, "inputs.txt"))?), false)? { make_base(at)? }
         let ksp = if model.ksp.len() > 0 { ksp_step(at, model, worker)?.run(at, worker)? } else { Outcome.Unchanged }
         if ksp is .Failed { return false }
         let kotlin = kotlin_step(at, model, worker)?.run(at, worker)?
         if kotlin is .Failed { return false }
         if ksp is .Unchanged && kotlin is .Unchanged {
             // Resources edited just now may belong with the code that was just compiled.
-            if !(is_synced(at)? && has_base(at)?) { continue }
+            if !(is_synced(at)? && has_base(at)? && has_resources(at)?) { continue }
             if apk && !pack(at, model, worker)? { return false }
             break
         }
