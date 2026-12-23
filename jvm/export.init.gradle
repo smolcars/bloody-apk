@@ -92,8 +92,9 @@ gradle.projectsEvaluated {
             if (new File(root.projectDir, 'buildSrc').exists()) unsupported << 'buildSrc'
             def sets = app.android.sourceSets
             def filters = [kt.sourceFileFilter] + sets*.kotlin*.filter + sets*.java*.filter
-            if (filters.any { it.excludes || it.excludeSpecs || it.includeSpecs } || !('**/*.kt' in kt.includes) ||
-                !sets.every { '**/*.kt' in it.kotlin.includes && '**/*.java' in it.java.includes }) {
+            def kotlin = ['**/*.kt', '**/*.kts']
+            if (filters.any { it.excludes || it.excludeSpecs || it.includeSpecs } || !kt.includes.containsAll(kotlin) ||
+                !sets.every { it.kotlin.includes.containsAll(kotlin) && '**/*.java' in it.java.includes }) {
                 unsupported << 'including or excluding single source files'
             }
             def originals = v.compileConfiguration.incoming.artifacts.artifactFiles.files

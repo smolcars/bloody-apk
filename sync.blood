@@ -69,7 +69,8 @@ fn sync(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
     let same = read_inputs(at)? == inputs && fingerprints(at, inputs)? == setup
     inputs.append_move(libraries)
     let touched = inputs.any { i => (i.kind == "file" || i.kind == "stamp") && touched_since(input_file(at, i), began) }
-    if touched || !same {
+    let gone = model.local_libraries.any { l => !is_there(l) }
+    if touched || gone || !same {
         fail Failed { message: "the project's setup changed while Gradle was reading it; run it again" }
     }
     std.sys.Fs.write_atomic(inputs_path(at), std.bytes.of_str("${at.project}\n$setup$stamps"))?
