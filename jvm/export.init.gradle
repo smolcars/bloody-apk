@@ -62,7 +62,7 @@ gradle.projectsEvaluated {
         t.doLast {
             def kt = ktProvider.get()
             def ksp = kspProvider?.get()?.kspConfig
-            if (ksp?.processorClasspath?.empty) ksp = null
+            if (ksp?.processorClasspath?.empty || !kspProvider?.get()?.enabled) ksp = null
             def gradleKsp = ksp ? ksp.outputBaseDir.get().asFile.path + '/' : null
             def ours = { path -> ksp && path.startsWith(gradleKsp) ? props['bloody.ksp'] + '/' + path.substring(gradleKsp.length()) : path }
             def cl = kt.class.classLoader
@@ -137,7 +137,7 @@ gradle.projectsEvaluated {
                 processors.each { kspLines << "processor\t$it" }
                 ksp.excludedProcessors.get().each { kspLines << "exclude\t$it" }
             }
-            if ((args + kspLines).any { it.contains('\n') }) unsupported << 'a compiler or KSP option with a line break'
+            if ((args + kspLines).any { it =~ /[\r\n]/ }) unsupported << 'a compiler or KSP option with a line break'
 
             def model = [
                 variant: v.name,

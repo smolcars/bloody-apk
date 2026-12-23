@@ -220,6 +220,11 @@ public final class Worker {
             for (Object p : ServiceLoader.load(loader.loadClass("com.google.devtools.ksp.processing.SymbolProcessorProvider"), loader)) {
                 if (!r.excluded.contains(p.getClass().getName())) providers.add(p);
             }
+            // KSP itself would go on and generate nothing, but its Gradle plugin refuses this.
+            if (providers.isEmpty()) {
+                out.write("e: [ksp] No providers found in processor classpath.\n");
+                return false;
+            }
             // KSP and its processors print their messages.
             ByteArrayOutputStream printed = new ByteArrayOutputStream();
             System.setOut(new PrintStream(printed, true, StandardCharsets.UTF_8));

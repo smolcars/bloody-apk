@@ -202,10 +202,10 @@ test "only what is inside function bodies can change without running KSP again" 
         assert shape(before) != shape(before.replace(edit.0, edit.1))
     }
     // Processors can find these, or the code isn't understood.
-    for body in ["class A", "@B val c = 1", "fun d() {}", "val e = object : F {}", "contract { returns() implies g }", "\"\"\"", "$$$$\"$$\""] {
+    for body in ["class A", "@B val c = 1", "fun d() {}", "val e = object : F {}", "\"\"\"", "$$$$\"$$\""] {
         let text = "fun a() { $body }"
         assert shape(text) == text
     }
-    // The type comes from the code.
-    for text in ["fun a() = b { 1 }", "val a get() = run { 1 }", "val a by lazy { 1 }"] { assert shape(text) == text }
+    // The type comes from the code, or could because of a contract.
+    for text in ["import kotlin.contracts.contract as c\nfun a() { c { returns() implies b } }", "fun a() = b { 1 }", "val a get() = run { 1 }", "val a by lazy { 1 }"] { assert shape(text) == text }
 }
