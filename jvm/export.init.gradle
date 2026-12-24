@@ -903,10 +903,10 @@ gradle.projectsEvaluated {
 
             def made = madeBy(seen)
             resFolders.removeAll { under(it, made) }
-            def glances = resFolders.collectMany {
-                (app.tasks.named("merge${cap}Resources").get().viewBindingEnabled.get() ? ["layouts\t$it"] : []) +
-                    (languages ? ["filled\t$it", "stamp\t$it/resources.properties"] : [])
-            }
+            def binding = app.tasks.named("merge${cap}Resources").get().viewBindingEnabled.get()
+            def glances = resFolders.collectMany { (binding ? ["layouts\t$it"] : []) + (languages ? ["filled\t$it", "stamp\t$it/resources.properties"] : []) }
+            // Another run of Gradle also writes these, maybe from a layout that is there only for a moment.
+            if (binding) glances << "made\t${app.tasks.named("dataBindingGenBaseClasses$cap").get().sourceOutFolder.get()}"
             // Gradle can make compiler arguments from the contents of these.
             glances.addAll(kinds.values().collectMany { it.read }.unique().collect { "content\t$it" })
             new File(base, 'inputs').text = (found.findAll { !under(it, made) }.collect { "stamp\t$it" } + glances + providedInputs()).join('\n')

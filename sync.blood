@@ -261,17 +261,17 @@ fn capitalize(s: str) -> str {
 }
 
 /// One thing the setup depends on: a `file`'s contents, the `stamp` of a library or folder of classes, the `content` of a file or
-/// everything in a folder, a folder with build `logic`, what kind of `entry` is there, the `layouts` in a folder of resources, the
-/// names in a `dir` or in a whole `tree`, those of the folders in it that are `filled`, an `env` variable, or all `envs` that start with
-/// `name`. What a `process` answers can't be tracked.
+/// everything in a folder, the same for a folder that Gradle `made`, a folder with build `logic`, what kind of `entry` is there, what view
+/// binding sees of the `layouts` in a folder of resources, the names in a `dir` or in a whole `tree`, those of the folders in it that are
+/// `filled`, an `env` variable, or all `envs` that start with `name`. What a `process` answers can't be tracked.
 @derive(Eq, Show)
 pub struct Input {
     pub kind: str
     pub name: str
 }
 
-/// `name` relative to the project, as Gradle reports it, or already absolute.
-fn is_path(i: Input) -> bool { !i.kind.starts_with("env") && i.kind != "process" }
+/// `name` relative to the project, as Gradle reports it, or already absolute. Gradle writes to what it `made` itself.
+fn is_path(i: Input) -> bool { !i.kind.starts_with("env") && i.kind != "process" && i.kind != "made" }
 
 fn warn(what: str, name: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("sync: warning: can't track $what $name; run `bloody sync` when it changes")
@@ -302,10 +302,21 @@ fn fingerprint(at: Paths, i: Input) -> str needs { std.sys.Fs, std.sys.Env } fai
     if i.kind == "entry" { return if st.kind is .Dir { "folder" } else { "file" } }
     if i.kind == "stamp" { return classpath_key([path])? }
     if i.kind == "logic" { return classpath_key([path], true)? }
-    if i.kind == "content" { return content_key([path])? }
+    if i.kind == "content" || i.kind == "made" { return content_key([path])? }
     if i.kind == "layouts" {
-        let folders = [std.path.join(path, e.name) for e in std.sys.Fs.list(path)? if e.name.starts_with("layout")]
-        return classpath_key(folders)?
+        let seen = ""
+        for e in std.sys.Fs.list(path)? {
+            if !e.name.starts_with("layout") { continue }
+            let folder = std.path.join(path, e.name)
+            for file in inside(folder, folder, false) ?? [folder.clone()] {
+                let key = match (try std.sys.Fs.read_text(file)).ok() {
+                    .Some(xml) => hash_of(layout_shape(xml))
+                    .None => content_key([file.clone()])?
+                }
+                seen.push("$file $key\n")
+            }
+        }
+        return hash_of(seen)
     }
     if i.kind == "filled" {
         let folders = [e.name.clone() for e in std.sys.Fs.list(path)? if (std.sys.Fs.list(std.path.join(path, e.name)) ?? []).len() > 0]

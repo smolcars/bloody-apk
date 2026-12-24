@@ -324,12 +324,12 @@ test "report inputs keep files, entries and variables, once each" {
 test "a base APK goes stale with the setup and with every file that went into it" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         let at = Paths { project: "/p", app: "", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
-        for dir in ["/p/s/base", "/p/res/values"] { std.sys.Fs.make_dir_all(dir)? }
+        for dir in ["/p/s/base", "/p/s/made", "/p/res/values"] { std.sys.Fs.make_dir_all(dir)? }
         std.sys.write_text(inputs_path(at), "one setup")?
         std.sys.write_text("/p/res/values/strings.xml", "one")?
-        let inputs = [Input { kind: "stamp", name: "/p/res" }, Input { kind: "stamp", name: "/p/debug/res" }]
+        let inputs = [Input { kind: "stamp", name: "/p/res" }, Input { kind: "stamp", name: "/p/debug/res" }, Input { kind: "made", name: "/p/s/made" }]
         assert !has_base(at)?
-        for change in ["/p/res/values/strings.xml", "/p/res/values/new.xml", "/p/debug/res", inputs_path(at)] {
+        for change in ["/p/res/values/strings.xml", "/p/res/values/new.xml", "/p/debug/res", "/p/s/made/Binding.java", inputs_path(at)] {
             std.sys.write_text(base_path(at, "inputs.txt"), "${setup_key(at)}\n${fingerprints(at, inputs)?}")?
             assert has_base(at)?
             std.sys.Fs.make_dir_all("/p/debug")?
@@ -625,6 +625,42 @@ test "a folder counts as filled with its first file" {
         assert filled != empty
         std.sys.write_text("/p/res/values-fr/t.xml", "two")?
         assert fingerprint(at, res)? == filled
+    }
+}
+
+test "layouts: only what view binding sees counts" {
+    let layout = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android">
+          <!-- <Button android:id="@+id/no"/> -->
+          <view class="a.B" android:id = '@+id/one' android:text="a > b" tools:viewBindingType="C"/>
+          <include layout="@layout/other" android:layout_margin="1dp" />
+          <A tools:viewBindingIgnore="true" android:tag="t" android:text="@{b}" android:hint='@={c}' android:alpha="1"/>
+        </LinearLayout>
+        """
+    let outline = """
+        <?xml encoding="utf-8"><LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"><view class="a.B" android:id='@+id/one' tools:viewBindingType="C"/><include layout="@layout/other"/><A tools:viewBindingIgnore="true" android:tag="t" android:text="@{b}" android:hint='@={c}'/></LinearLayout>
+        """
+    assert layout_shape(layout) == outline.trim()
+    for whole in ["<layout><A b=\"1\"/></layout>", "<A b=\"1\"", "<A b/>", "<!DOCTYPE a><A b=\"1\"/>", "<A><!-- b", "<A b=\"1/>", "<A><?p > <!-- ?><B b=\"1\"/><!-- --></A>"] { assert layout_shape(whole) == whole }
+}
+
+test "layouts: the look of one changes nothing, but its views and its name do" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let at = Paths { project: "/p", app: "", variant: "debug", state: "/p/s", home: "/h", jvm: "/j" }
+        for dir in ["/p/res/layout", "/p/res/layout-land", "/p/res/values"] { std.sys.Fs.make_dir_all(dir)? }
+        let res = Input { kind: "layouts", name: "/p/res" }
+        std.sys.write_text("/p/res/layout/one.xml", "<A b=\"1\"/>")?
+        let old = fingerprint(at, res)?
+        std.sys.write_text("/p/res/values/strings.xml", "<resources/>")?
+        std.sys.write_text("/p/res/layout/one.xml", "<A b=\"2\"/>")?
+        assert fingerprint(at, res)? == old
+        // The last two aren't text.
+        for (file, now) in [("layout/one.xml", b"<B/>"), ("layout-land/one.xml", b"<A/>"), ("layout/two.xml", b"<\xff/>"), ("layout/two.xml", b"<\xfe/>")] {
+            let before = fingerprint(at, res)?
+            std.sys.Fs.write_atomic("/p/res/$file", now)?
+            assert fingerprint(at, res)? != before
+        }
     }
 }
 

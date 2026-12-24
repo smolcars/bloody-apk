@@ -430,6 +430,79 @@ fn string_end(t: [u8], from: u64, java: bool) -> u64 fails { NotFound } {
     fail NotFound {}
 }
 
+/// What view binding sees of a layout: its elements, their IDs and the few other attributes that it looks at. Data binding looks at
+/// everything, so a file for that stays as it is, and so does anything unclear, which at worst runs Gradle for nothing.
+fn layout_shape(xml: str) -> str { (try layout_outline(xml)).ok() ?? xml.clone() }
+
+fn layout_outline(xml: str) -> str fails { NotFound } {
+    let t = std.bytes.of_str(xml)
+    let out = ""
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] != '<' {
+            i += 1
+            continue
+        }
+        if xml[i..].starts_with("<!--") {
+            i += 4
+            while !xml_starts(t, i, b"-->")? { i += 1 }
+            continue
+        }
+        let from = i
+        i += if peek(t, i + 1) == '/' || peek(t, i + 1) == '?' { 2 } else { 1 }
+        i = xml_name_end(t, i)?
+        // Only the first line can be this and nothing else can start with `<?`, because that ends in another way.
+        let first = xml[from..i] == "<?xml" && out.is_empty()
+        if xml[from..i] == "<layout" || peek(t, from + 1) == '?' && !first { fail NotFound {} }
+        out.push(xml[from..i])
+        while peek(t, i) != '>' {
+            if is_blank(peek(t, i)) || peek(t, i) == '?' {
+                i += 1
+                continue
+            }
+            if peek(t, i) == '/' {
+                out.push("/")
+                i += 1
+                continue
+            }
+            let end = xml_name_end(t, i)?
+            let name = xml[i..end]
+            i = end
+            while is_blank(peek(t, i)) { i += 1 }
+            if peek(t, i) != '=' { fail NotFound {} }
+            i += 1
+            while is_blank(peek(t, i)) { i += 1 }
+            let open = i
+            if peek(t, i) != '"' && peek(t, i) != '\'' { fail NotFound {} }
+            i += 1
+            while peek(t, i) != t[open] {
+                if i >= t.len() { fail NotFound {} }
+                i += 1
+            }
+            i += 1
+            let value = xml[open..i]
+            let kept = ["id", "tag", "layout", "class", "encoding"].any { k => name == k || name.ends_with(":$k") }
+            if kept || name.contains("viewBinding") || name.starts_with("xmlns") || value[1..].starts_with("@{") || value[1..].starts_with("@=") { out.push(" $name=$value") }
+        }
+        out.push(">")
+    }
+    move out
+}
+
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+fn xml_starts(t: [u8], i: u64, what: [u8]) -> bool fails { NotFound } {
+    if i + what.len() > t.len() { fail NotFound {} }
+    t[i..i + what.len()] == what
+}
+
+fn xml_name_end(t: [u8], from: u64) -> u64 fails { NotFound } {
+    let i = from
+    while is_word(peek(t, i)) || peek(t, i) == ':' || peek(t, i) == '.' || peek(t, i) == '-' || peek(t, i) == '$' { i += 1 }
+    if i == from { fail NotFound {} }
+    i
+}
+
 fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 }
 
 fn peek(t: [u8], i: u64) -> u8 { if i < t.len() { t[i] } else { 0 } }
