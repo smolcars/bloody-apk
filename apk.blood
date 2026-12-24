@@ -126,7 +126,7 @@ fn make_base(at: Paths) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
 
     let base = "$setup\n${stamps[0]}"
     let not_ours = read_own(base_path(at, "not_ours"))?
-    if !not_ours.is_empty() { std.sys.Stdio.eprintln("modules: Gradle has to compile them all, because of $not_ours") }
+    if !not_ours.is_empty() { std.sys.Stdio.eprintln("modules: Gradle has to compile $not_ours") }
     let slow = read_own(base_path(at, "slow"))?
     if !slow.is_empty() {
         std.sys.Stdio.eprintln("resources: Gradle has to make them every time, because of $slow")

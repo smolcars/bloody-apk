@@ -30,7 +30,7 @@ stops and tells you why, so you never get a wrong build.
 | Build the resources: texts, layouts, images | ✅ Works, but Gradle still does it for some apps, such as those with data binding, after an edit to a navigation graph, and in apps with view binding after an edit to the views in a layout or their IDs |
 | Run unit tests | ✅ Works with JUnit 4 and Robolectric, but not yet in apps with Hilt or other plugins that change compiled classes |
 | Manifest | Gradle still does this |
-| Apps with more than one module | ✅ Works, but Gradle still compiles the other modules if one of them has no Kotlin or does something unusual, and it still builds their resources |
+| Apps with more than one module | ✅ Works, but Gradle still compiles the modules that have no Kotlin or do something unusual, with everything that those use, and it still builds the resources of all |
 | Code that the project's own Gradle tasks generate | ✅ Works, Gradle still runs those tasks |
 | Java annotation processors with kapt | Not started |
 | C and C++ code | ✅ Works with CMake, which Gradle still runs after an edit to that code |

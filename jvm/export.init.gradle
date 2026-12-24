@@ -244,7 +244,8 @@ gradle.projectsEvaluated {
     def visit
     // Some of a module's dependencies are only found out now, and only whoever holds the module may do that.
     def states = gradle.services.get(org.gradle.api.internal.project.ProjectStateRegistry)
-    visit = { task -> if (seen.add(task)) states.stateFor(task.project).fromMutableState { task.taskDependencies.getDependencies(task) }.each { visit(it) } }
+    def needs = [:]
+    visit = { task -> if (seen.add(task)) (needs[task] = states.stateFor(task.project).fromMutableState { task.taskDependencies.getDependencies(task) }).each { visit(it) } }
 
     def providedInputs = {
         def made = seen.collectMany { it.outputs.files.files } + [new File(props['bloody.build'])]
@@ -390,11 +391,13 @@ gradle.projectsEvaluated {
     def isProfiled = { change -> change && (change.profilingTransforms?.getOrNull() || change.excludes?.get()) }
     def isCustom = { task -> task.actions && !isKnown(task.class.name) }
 
-    // The other modules whose code `bloody` compiles itself: all of them, or none when one needs more than that.
-    // shortcut: Gradle compiles all modules if one of them has no Kotlin, more than one compile task or does something unusual, compile
-    // the ones that don't depend on such a module here if that is common.
+    // The other modules whose code `bloody` compiles itself.
+    // shortcut: Gradle compiles the modules that have no Kotlin, more than one compile task or do something unusual, and all that those
+    // use. Compile some of these here too if they are what people edit.
     def modules = []
     def notOurs = [] as LinkedHashSet
+    // How many modules Gradle compiles, and why.
+    def left = ''
     // Files of these modules that nothing here knows.
     def strange = [] as LinkedHashSet
     // Where the classes in a module's jar are once `bloody` compiles it, and that jar, which Gradle still puts its resources and `R` in.
@@ -418,7 +421,9 @@ gradle.projectsEvaluated {
     // Has to know all tasks of `assemble` first.
     def findModules = {
         def ids = [v.runtimeConfiguration, v.compileConfiguration].collectMany { it.incoming.resolutionResult.allComponents*.id }.unique()
-        def found = ids.findAll { isModule(it) && it.build.buildPath == ':' && it.projectPath != app.path }.collect { p ->
+        // Code from another build is refused elsewhere.
+        def isHere = { isModule(it) && it.build.buildPath == ':' }
+        def found = ids.findAll { isHere(it) && it.projectPath != app.path }.collect { p ->
             def module = root.project(p.projectPath)
             def isKotlin = { it.project == module && it.class.name - '_Decorated' == 'org.jetbrains.kotlin.gradle.tasks.KotlinCompile' }
             // Gradle converts the jars of modules without Android, and doesn't tell which tasks made them.
@@ -473,17 +478,35 @@ gradle.projectsEvaluated {
         def makes = { it.outputs.files.files.every { f -> under(f, [new File(props['bloody.build'])]) } }
         notOurs.addAll(found.findAll { it && !it.tasks.every(makes) }*.project*.path)
         // One that changes these classes, for example, would get none.
-        def ours = found*.tasks.flatten()
-        def uses = { task ->
+        def used = { tasks ->
             def all = [] as Set
             def add
-            add = { t -> t.taskDependencies.getDependencies(t).each { if (all.add(it)) add(it) } }
-            add(task)
-            all.any { it in ours }
+            add = { t -> needs[t].each { if (all.add(it)) add(it) } }
+            tasks.each { add(it) }
+            found.findAll { it && it.tasks.any { it in all } }*.project*.path
         }
-        notOurs.addAll(seen.findAll { isCustom(it) && !(it.class.simpleName in ['Jar_Decorated', 'ProcessResources_Decorated']) && uses(it) }*.path)
-        if (notOurs) return
-        modules.addAll(found)
+        // Gradle can only compile a module after everything that it uses. The tasks don't tell all of it, because Gradle converts some jars. The
+        // graph knows what replaces a library, and what a module declares also has what it only compiles with.
+        def graph = [v.runtimeConfiguration, v.compileConfiguration].collectMany { it.incoming.resolutionResult.allComponents }.findAll { isHere(it.id) }
+        def theirs = [] as Set
+        def leave
+        leave = { path ->
+            if (!theirs.add(path)) return
+            def next = graph.findAll { it.id.projectPath == path }.collectMany { it.dependencies }.findAll { it.hasProperty('selected') && isHere(it.selected.id) }*.selected*.id*.projectPath
+            def project = root.project(path)
+            states.stateFor(project).applyToMutableState {
+                next += project.configurations.findAll { !(it.name =~ /^(androidTest|test)/) }.collectMany { it.dependencies.withType(ProjectDependency)*.path }
+            }
+            (used(seen.findAll { it.project.path == path }) + next).each { leave(it) }
+        }
+        (clash.exists() ? ids.findAll(isHere)*.projectPath : notOurs.toList()).each { leave(it) }
+        seen.findAll { isCustom(it) && !(it.class.simpleName in ['Jar_Decorated', 'ProcessResources_Decorated']) }.each { task ->
+            def some = used([task]) - theirs
+            if (some) notOurs << task.path
+            some.each { leave(it) }
+        }
+        modules.addAll(found.findAll { it && !(it.project.path in theirs) })
+        if (modules.size() < found.size()) left = "${found.size() - modules.size()} of ${found.size()}, because of ${notOurs.join(', ')}"
         modules*.tasks.flatten().each { it.enabled = false }
         // What these made in an earlier run would still end up in the jars.
         gradle.taskGraph.whenReady { modules*.tasks.flatten().each { it.outputs.files.files.each { f -> f.directory ? f.deleteDir() : f.delete() } } }
@@ -892,7 +915,7 @@ gradle.projectsEvaluated {
                 new File(base, "code/$module").text = kinds[module].collectMany { name, some -> some.collect { "$name\t$it\n" } }.join('')
             }
             new File(base, 'modules').text = order.join('\n')
-            new File(base, 'not_ours').text = notOurs.join(', ')
+            new File(base, 'not_ours').text = left
             unsupported.addAll(strange.collect { "the file $it of another module" })
 
             // Everything the tasks above read that no other task made. Library downloads never change.
