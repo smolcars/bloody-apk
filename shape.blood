@@ -95,8 +95,9 @@ fn Outline.of(text: str) -> Outline { Outline { text: text.clone(), names: [], v
 fn java_shape(text: str) -> Outline { (try java_outline(text)).ok() ?? Outline { names: ["*"], ..Outline.of(text) } }
 
 fn java_outline(text: str) -> Outline fails { NotFound } {
-    // Written like this, any character could be a bracket or a quote.
-    if text.contains("\\u00") { fail NotFound {} }
+    // Written with its number, a character can be a bracket or a quote. The ones that Protobuf's code is full of can't.
+    let signs = ["u", "000a", "000A", "000d", "000D", "002", "003", "004", "005", "006", "007"]
+    if (text.split("\\u")[1..].any { n => signs.any { s => n.starts_with(s) } }) { fail NotFound {} }
     let t = std.bytes.of_str(text)
     let out = ""
     let names: Vec<str> = []
@@ -114,6 +115,8 @@ fn java_outline(text: str) -> Outline fails { NotFound } {
             i = end
             continue
         }
+        // Part of a name.
+        if token == "\\" { fail NotFound {} }
         let keyword = last == "class" || last == "interface" || last == "enum" || last == "record"
         if keyword && (is_word(t[i]) || t[i] == '$') { names.push(token.clone()) }
         match token {
