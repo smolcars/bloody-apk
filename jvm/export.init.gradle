@@ -256,6 +256,8 @@ gradle.projectsEvaluated {
         def convert = [resolve: { t, node, found ->
             def steps = node instanceof DefaultTransformNodeDependency ? node.nodes*.getTransformedArtifacts() : node instanceof WorkNodeAction ? [node] : null
             steps?.each { step -> if (converted.add(step)) todo << ({ step.visitDependencies(it) } as TaskDependencyContainer) }
+            // Gradle only finds a module that takes the place of a library once it resolves everything.
+            if (node instanceof DefaultTransformNodeDependency) todo.addAll(node.nodes.findAll { converted.add(it) }*.upstreamDependencies*.selectedArtifacts())
             steps != null
         }] as WorkDependencyResolver
         while (todo) all.addAll(new CachingTaskDependencyResolveContext([WorkDependencyResolver.TASK_AS_TASK, convert]).getDependencies(task, todo.remove(0)))
