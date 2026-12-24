@@ -125,7 +125,9 @@ fn read_inputs(at: Paths) -> Vec<Input> needs { std.sys.Process, std.sys.Fs, std
     }
     for name in ["ANDROID_AAPT_IGNORE", "GRADLE_OPTS", "GRADLE_USER_HOME", "JAVA_HOME", "JAVA_OPTS"] { inputs.push(Input { kind: "env", name: name.clone() }) }
     inputs.push(Input { kind: "envs", name: "ORG_GRADLE_PROJECT_" })
-    inputs.append_move(report_inputs(take_report(at, mark)?, mark)?)
+    // Android's plugin looks for files of its older versions where C and C++ code is built.
+    let cxx = std.path.join(at.state, "build/cxx/")
+    inputs.append_move([i.clone() for i in report_inputs(take_report(at, mark)?, mark)? if !input_file(at, i).starts_with(cxx)])
     inputs.sort_by { a, b => "${a.kind}\t${a.name}".cmp("${b.kind}\t${b.name}") }
     move inputs
 }

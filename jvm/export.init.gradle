@@ -13,12 +13,56 @@ gradle.beforeProject { p ->
     // Build folders of our own, so that nothing here changes the project's and its other builds don't change ours.
     // `:a:b` and `:a-b` need different ones.
     p.layout.buildDirectory.set(new File(props['bloody.build'], 'project' + p.buildTreePath.replace('-', '-0').replace(':', '-1')))
+    // CMake has its own, next to the build script. After the build scripts, because this may only be set where there is C or C++ code.
+    ['com.android.application', 'com.android.library'].each { id ->
+        p.pluginManager.withPlugin(id) {
+            p.extensions.getByName('androidComponents').finalizeDsl { android ->
+                android.externalNativeBuild.with { [cmake, ndkBuild] }.findAll { it.path }.each { it.buildStagingDirectory = new File(props['bloody.build'], 'cxx/' + p.layout.buildDirectory.get().asFile.name) }
+            }
+        }
+    }
 }
 def under = { File f, parents -> parents.any { f.toPath().startsWith(it.toPath()) } }
 gradle.projectsEvaluated {
     def moved = gradle.rootProject.allprojects.findAll { !under(it.layout.buildDirectory.get().asFile, [new File(props['bloody.build'])]) }
     // Before any task runs, because those would write there.
     if (moved) throw new GradleException("bloody: build scripts that move the build folder aren't supported yet: ${moved*.buildTreePath}")
+}
+// The steps in Ninja's plan for a folder with C or C++ code.
+def stepsIn = { File dir -> new File(dir, 'build.ninja').text.replace('$\n', '').readLines().findAll { it.startsWith('build ') }*.substring(6) }
+def filesIn = { File dir, String names -> names.split(/(?<!\$)[ :|]+/).findAll().collect { dir.toPath().resolve(it.replaceAll(/\$(.)/, '$1')).normalize().toFile() } }
+// What Ninja makes, by the part of a step before its colon. What is called `phony` makes nothing.
+def madeIn = { File dir -> stepsIn(dir)*.split(/(?<!\$):/, 2).findAll { !it[1].startsWith(' phony') }.collectMany { filesIn(dir, it[0]) } }
+// What Android's plugin writes down about a build with CMake.
+def howIn = { File dir -> new groovy.json.JsonSlurper().parse(new File(dir, 'android_gradle_build.json')) }
+// What Ninja says. Without the project's own arguments, because those can change that.
+def ninja = { File dir, args ->
+    def program = howIn(dir).buildTargetsCommandComponents
+    if (!program) throw new GradleException("bloody can't build C or C++ code with this old version of CMake, in $dir")
+    def start = new ProcessBuilder([program[0], '-C', dir.path] + args).redirectErrorStream(true)
+    // What each step that runs starts with.
+    start.environment().put('NINJA_STATUS', 'bloody: ')
+    def run = start.start()
+    def said = run.text
+    if (run.waitFor()) throw new GradleException("bloody: Ninja failed in $dir: $said")
+    said.readLines()
+}
+gradle.taskGraph.whenReady { graph ->
+    graph.allTasks.findAll { it.class.simpleName == 'ExternalNativeBuildJsonTask_Decorated' }.each { task ->
+        def abi = task.@abi
+        def check = { folders ->
+            if (!folders.every { under(it.canonicalFile, [new File(props['bloody.build']).canonicalFile]) }) throw new GradleException("bloody: C or C++ code that is built in a folder bloody can't choose isn't supported yet: $task.path")
+        }
+        check([abi.cxxBuildFolder, abi.soFolder, abi.soRepublishFolder, abi.intermediatesParentFolder, abi.prefabFolder])
+        // Only CMake knows where each file goes. This runs before Ninja makes any.
+        task.doLast {
+            def dir = abi.cxxBuildFolder
+            if ("$abi.variant.module.buildSystem" != 'CMAKE') return
+            // An edit can move them, and Ninja would start CMake again and make them in one go. So that comes first, where there is a step for it.
+            if (stepsIn(dir).any { it.startsWith('build.ninja') }) ninja(dir, ['build.ninja'])
+            check(madeIn(dir))
+        }
+    }
 }
 // `buildSrc` and included builds, which only make plugins for the project.
 if (gradle.parent) return
@@ -643,6 +687,37 @@ gradle.projectsEvaluated {
         it.dexFolders.setFrom(all.filter { f -> !under(f, mergeProjectDex.get().outputs.files.files) })
     }
 
+    // What C and C++ code is made of. Android's tasks don't say, because they leave it to CMake and Ninja to find out what changed.
+    // shortcut: after an edit to any of it Gradle runs those two, run Ninja here if that is too slow for someone.
+    def readsOfNative = { unsupported ->
+        gradle.taskGraph.allTasks.findAll { it.class.simpleName == 'ExternalNativeBuildJsonTask_Decorated' }.collectMany { task ->
+            def abi = task.@abi
+            def dir = abi.cxxBuildFolder
+            if ("$abi.variant.module.buildSystem" != 'CMAKE') {
+                unsupported << "C or C++ code that isn't built with CMake, in $task.project.path"
+                return []
+            }
+            def how = howIn(dir)
+            // The same ones as Android's `findLibrariesToBuild`.
+            def targets = abi.variant.buildTargetSet
+            def implied = abi.variant.implicitBuildTargetSet
+            def built = how.libraries.values().findAll { targets ? it.artifactName in targets + implied : it.output && (it.artifactName in implied || it.output =~ '(\\.so|/[^/.]+)$') }*.artifactName.unique()
+            // Such as another build tool that CMake starts every time. What those read is unknown.
+            if (built && ninja(dir, built).any { it.startsWith('bloody: ') && it != 'bloody: Re-checking globbed directories...' }) unsupported << "C or C++ code with steps that run every time, in $task.project.path"
+            if (new File(dir, 'build.ninja').readLines().any { it.startsWith('  depfile = ') }) unsupported << "C or C++ code with steps that make their own list of what they read, in $task.project.path"
+            def headers = ninja(dir, ['-t', 'deps']).findAll { it.startsWith('    ') }*.trim()
+            // The folders where CMake looks for new files.
+            def globs = new File(dir, 'CMakeFiles/VerifyGlobs.cmake')
+            def searched = !globs.exists() ? [] : (globs.text =~ /file\(GLOB.*"([^"]*)"\)/).collect { it[1].replaceAll(/[^\/]*([*?\[].*)?$/, '') }
+            // CMake can name our own folder in another way, such as `/tmp` for `/private/tmp`.
+            def own = [new File(props['bloody.build']).canonicalFile]
+            // An edit can move them after the check above, which Ninja only finds out when it starts CMake again.
+            if (!madeIn(dir).every { under(it.canonicalFile, own) }) unsupported << "C or C++ code that is built in a folder bloody can't choose, in $task.project.path"
+            def toFiles = { it.collect { f -> dir.toPath().resolve(f).normalize().toFile() } }
+            // Also what isn't there: a folder can still come, and what went after Ninja ran has to be noticed.
+            (stepsIn(dir).collectMany { filesIn(dir, it) } + toFiles(headers + searched + how.buildFiles)).unique().findAll { !under(it.canonicalFile, own) }
+        }
+    }
     def madeBy = { tasks -> tasks.collectMany { it.outputs.files.files } + [new File(gradle.gradleUserHomeDir, 'caches'), new File(props['bloody.build'])] }
     // There can also be an APK for each type of processor. This is about the one for all of them.
     def forAll = { folder -> new File(v.artifacts.builtArtifactsLoader.load(folder.get()).elements.find { it.filters.empty }.outputFile) }
@@ -853,8 +928,7 @@ gradle.projectsEvaluated {
                     }
                 }
             }
-            // These leave it to CMake to find out what changed.
-            unsupported.addAll(gradle.taskGraph.allTasks.findAll { it.class.name.contains('ExternalNativeBuild') }.collect { "C or C++ code built by $it.path" })
+            found.addAll(readsOfNative(unsupported))
             def resFolders = [] as TreeSet
             app.android.sourceSets.findAll { !(it.name =~ /^(androidTest|test)/) }.each { s ->
                 resFolders.addAll(s.res.srcDirs)
@@ -914,7 +988,7 @@ gradle.projectsEvaluated {
             new File(base, 'resources').text = slow ? '' : recipe.collect { "set\t$it\n" }.join('')
             new File(base, 'slow').text = slow.join('; ')
             new File(base, 'jars').text = jars()
-            new File(base, 'unsupported').text = unsupported.join('; ')
+            new File(base, 'unsupported').text = unsupported.unique().join('; ')
             new File(base, 'setup').text = lines.collect { it + '\n' }.join('')
         }
     }

@@ -33,7 +33,8 @@ stops and tells you why, so you never get a wrong build.
 | Apps with more than one module | ✅ Works, but Gradle still compiles the other modules if one of them has no Kotlin or does something unusual, and it still builds their resources |
 | Code that the project's own Gradle tasks generate | ✅ Works, Gradle still runs those tasks |
 | Java annotation processors with kapt | Not started |
-| C and C++ code, apps without Kotlin, and APKs that are only for one type of processor | Not started |
+| C and C++ code | ✅ Works with CMake, which Gradle still runs after an edit to that code |
+| Apps without Kotlin, and APKs that are only for one type of processor | Not started |
 | Release builds, and debug builds with R8 | Gradle still makes and signs these, so they also work for apps that bloody can't build itself. bloody never sees your keys, and leaves out lint's check for releases |
 
 These apps give the same APK as with Gradle, after a full build and after a series of edits:
