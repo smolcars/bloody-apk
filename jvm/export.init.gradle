@@ -515,7 +515,7 @@ gradle.projectsEvaluated {
         // The usual jar of a module without Android, and its resources if they take nothing but those of KSP, which `bloody` adds too.
         def usual = found.findAll { it?.jar }.collectMany { m ->
             def resources = seen.find { it.project == m.project && it.name == 'processResources' }
-            def onlyKsp = resources && !hasRules(resources.mainSpec) && needs[resources].every { it in m.tasks && it.class.simpleName == 'KspAATask_Decorated' }
+            def onlyKsp = resources?.enabled && resources.actions.size() == 1 && resources.onlyIf.specs.size() < 2 && !hasRules(resources.mainSpec) && needs[resources].every { it in m.tasks && it.class.simpleName == 'KspAATask_Decorated' }
             [m.project.tasks.named('jar').get()] + (onlyKsp ? [resources] : [])
         }
         (seen.findAll(isCustom) - usual).each { task ->
