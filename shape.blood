@@ -340,7 +340,7 @@ fn skip_blank(t: [u8], from: u64) -> (u64, bool) fails { NotFound } {
         let comment = c == '/' && (peek(t, i + 1) == '/' || peek(t, i + 1) == '*')
         if !comment && c != ' ' && c != '\t' && c != '\r' && c != '\n' { break }
         let end = token_end(t, i)?
-        for b in t[i..end] { if b == '\n' { new_line = true } }
+        for b in t[i..end] { if b == '\n' || b == '\r' { new_line = true } }
         i = end
     }
     (i, new_line)
@@ -386,7 +386,7 @@ fn token_end(t: [u8], i: u64, java: bool = false) -> u64 fails { NotFound } {
         '-' => return if peek(t, j) == '>' { j + 1 } else { j }
         '/' => {
             if peek(t, j) == '/' {
-                while j < t.len() && t[j] != '\n' { j += 1 }
+                while j < t.len() && t[j] != '\n' && t[j] != '\r' { j += 1 }
                 return j
             }
             if peek(t, j) != '*' { return j }

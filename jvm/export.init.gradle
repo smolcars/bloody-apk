@@ -6,6 +6,7 @@
 import groovy.json.JsonOutput
 import org.gradle.api.internal.artifacts.transform.DefaultTransformNodeDependency
 import org.gradle.api.internal.tasks.CachingTaskDependencyResolveContext
+import org.gradle.api.internal.tasks.TaskDependencyContainer
 import org.gradle.api.internal.tasks.WorkDependencyResolver
 import org.gradle.api.internal.tasks.WorkNodeAction
 
@@ -253,8 +254,9 @@ gradle.projectsEvaluated {
     def allBefore = { task ->
         def all = [] as LinkedHashSet, converted = [] as Set, todo = [task.taskDependencies]
         def convert = [resolve: { t, node, found ->
-            if (node instanceof DefaultTransformNodeDependency) node.nodes.each { if (converted.add(it)) todo.addAll([it.inputArtifact, it.upstreamDependencies]) }
-            node instanceof DefaultTransformNodeDependency || node instanceof WorkNodeAction
+            def steps = node instanceof DefaultTransformNodeDependency ? node.nodes*.getTransformedArtifacts() : node instanceof WorkNodeAction ? [node] : null
+            steps?.each { step -> if (converted.add(step)) todo << ({ step.visitDependencies(it) } as TaskDependencyContainer) }
+            steps != null
         }] as WorkDependencyResolver
         while (todo) all.addAll(new CachingTaskDependencyResolveContext([WorkDependencyResolver.TASK_AS_TASK, convert]).getDependencies(task, todo.remove(0)))
         all
@@ -457,7 +459,7 @@ gradle.projectsEvaluated {
             def takes = { set, all -> [set, set.filter].every { !it.excludes && (!it.includes || it.includes.containsAll(all)) } }
             if (!kt.includes.containsAll(['**/*.kt', '**/*.kts']) || javac.includes || ([kt.sourceFileFilter, javac.patternSet] + sets*.filter).any { it.excludes || it.excludeSpecs || it.includeSpecs } || !both.every { takes(it.java, ['**/*.java']) && takes(it.kotlin, ['**/*.kt', '**/*.kts']) } ||
                 [kt, javac, ksp, change].findAll().any(isExtended) || [kt, javac].any { !it.enabled } || [kt, ksp, javac].any { it && it.onlyIf.specs.count { !it.spec.class.name.startsWith('com.google.devtools.ksp.') } > 1 } ||
-                jar && (hasRules(jar.rootSpec) || jar.actions.size() > 1) || isProfiled(change) || !visitorsOf(change).every { plain(change, it) } ||
+                jar && (hasRules(jar.rootSpec) || jar.actions.size() > 1 || needs[jar]?.any { it.project != module }) || isProfiled(change) || !visitorsOf(change).every { plain(change, it) } ||
                 javac.javaCompiler.present && javac.javaCompiler.get().metadata.installationPath.asFile.canonicalFile != new File(System.getProperty('java.home')).canonicalFile) notOurs << module.path
             def processors = ksp?.enabled && !ksp.kspConfig.processorClasspath.empty
             def build = module.layout.buildDirectory.get().asFile
@@ -499,15 +501,17 @@ gradle.projectsEvaluated {
         }
         def usedBy = { path -> used(seen.findAll { it.project.path == path }) }
         def users = seen.findAll { it.project != app && (it instanceof JavaCompile || it.class.simpleName == 'KotlinCompile_Decorated') }*.project - found*.project
-        notOurs.addAll(users*.path.unique().findAll(usedBy))
-        // Gradle converts a library together with the modules that it uses.
-        notOurs.addAll([v.runtimeConfiguration, v.compileConfiguration].collectMany { it.incoming.resolutionResult.allDependencies }.findAll { !isHere(it.from.id) && it.hasProperty('selected') && isHere(it.selected.id) }*.selected*.id*.projectPath)
+        notOurs.addAll(users*.path.unique().findAll { usedBy(it) - notOurs })
+        // Gradle converts what it compiles, and each library, together with the modules that these use.
+        def graph = [v.runtimeConfiguration, v.compileConfiguration].collectMany { it.incoming.resolutionResult.allDependencies }.findAll { it.hasProperty('selected') && isHere(it.selected.id) }
+        def withIt = { from -> graph.findAll { from(it.from.id) }*.selected*.id*.projectPath }
+        notOurs.addAll(withIt { !isHere(it) })
         // Gradle can only compile a module after everything that it uses.
         def leave
-        leave = { path -> if (theirs.add(path)) usedBy(path).each { leave(it) } }
+        leave = { path -> if (theirs.add(path)) (usedBy(path) + withIt { isHere(it) && it.projectPath == path }).each { leave(it) } }
         (clash.exists() ? ids.findAll(isHere)*.projectPath : notOurs.toList()).each { leave(it) }
-        // Those that every module without Android has.
-        def usual = found.findAll { it?.jar }.collectMany { m -> ['jar', 'processResources'].collect { m.project.tasks.named(it).get() } }
+        // The usual jar of a module without Android.
+        def usual = found.findAll { it?.jar }.collect { it.project.tasks.named('jar').get() }
         (seen.findAll(isCustom) - usual).each { task ->
             def some = used([task]) - theirs
             if (some) notOurs << task.path
@@ -818,11 +822,12 @@ gradle.projectsEvaluated {
         def dex = java.nio.ByteBuffer.wrap(file.bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         (0..<dex.getInt(0x60)).collect { i ->
             def type = dex.getInt(dex.getInt(0x64) + 32 * i), name = dex.getInt(dex.getInt(0x44) + 4 * type), at = dex.getInt(dex.getInt(0x3c) + 4 * name)
-            // Its length comes first.
+            // Its length comes first. Java needs the one in bytes.
             while (dex.get(at++) < 0) {}
             def end = at
             while (dex.get(end)) end++
-            new String(dex.array(), at + 1, end - at - 2, 'UTF-8') + '.class'
+            def text = [(end - at) >> 8, end - at] + Arrays.copyOfRange(dex.array(), at, end).toList()
+            new DataInputStream(new ByteArrayInputStream(text as byte[])).readUTF()[1..-2] + '.class'
         }
     }
 
@@ -883,7 +888,7 @@ gradle.projectsEvaluated {
             withoutResources(forAll(pkg.get().outputDirectory), new File(base, 'app.apk'))
             // Gradle refuses a class that two modules have, but doesn't see the ones in `modules`.
             def merged = named(["mergeLibDex$cap"])*.get().collectMany { it.outputs.files.asFileTree.files }.findAll { it.name.endsWith('.dex') }
-            new File(base, 'theirs').text = left ? merged.collectMany(classesIn).join('\n') : ''
+            new File(base, 'theirs').setText(left ? merged.collectMany(classesIn).join('\n') : '', 'UTF-8')
             lines << "set\ttheirs=$base/theirs"
             lines << "set\tmin=${params.minSdkVersion.get()}"
             params.desugarBootclasspath.files.each { lines << "set\tboot=$it" }
