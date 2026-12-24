@@ -512,8 +512,12 @@ gradle.projectsEvaluated {
         def leave
         leave = { path -> if (theirs.add(path)) (usedBy(path) + withIt { isHere(it) && it.projectPath == path }).each { leave(it) } }
         (clash.exists() ? ids.findAll(isHere)*.projectPath : notOurs.toList()).each { leave(it) }
-        // The usual jar of a module without Android.
-        def usual = found.findAll { it?.jar }.collect { it.project.tasks.named('jar').get() }
+        // The usual jar of a module without Android, and its resources if they take nothing but those of KSP, which `bloody` adds too.
+        def usual = found.findAll { it?.jar }.collectMany { m ->
+            def resources = seen.find { it.project == m.project && it.name == 'processResources' }
+            def onlyKsp = resources && !hasRules(resources.mainSpec) && needs[resources].every { it in m.tasks && it.class.simpleName == 'KspAATask_Decorated' }
+            [m.project.tasks.named('jar').get()] + (onlyKsp ? [resources] : [])
+        }
         (seen.findAll(isCustom) - usual).each { task ->
             def some = used([task]) - theirs
             if (some) notOurs << task.path
