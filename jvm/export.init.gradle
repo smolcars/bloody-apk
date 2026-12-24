@@ -438,6 +438,8 @@ gradle.projectsEvaluated {
         spec.includes || spec.excludes || spec.patterns.includeSpecs || spec.patterns.excludeSpecs ||
             spec.copyActions.any { it.class.name != 'org.gradle.jvm.tasks.Jar$ExcludeManifestAction' } || spec.children.any { hasRules(it) }
     }
+    // Whether a task always runs, and only does what Gradle's own class for it does.
+    def isPlain = { task -> task.enabled && task.onlyIf.specs.size() < 2 && task.actions*.class*.simpleName == ['StandardTaskAction'] }
     // Has to know all tasks of `assemble` first.
     def findModules = {
         def ids = [v.runtimeConfiguration, v.compileConfiguration].collectMany { it.incoming.resolutionResult.allComponents*.id }.unique()
@@ -461,7 +463,7 @@ gradle.projectsEvaluated {
             def takes = { set, all -> [set, set.filter].every { !it.excludes && (!it.includes || it.includes.containsAll(all)) } }
             if (!kt.includes.containsAll(['**/*.kt', '**/*.kts']) || javac.includes || ([kt.sourceFileFilter, javac.patternSet] + sets*.filter).any { it.excludes || it.excludeSpecs || it.includeSpecs } || !both.every { takes(it.java, ['**/*.java']) && takes(it.kotlin, ['**/*.kt', '**/*.kts']) } ||
                 [kt, javac, ksp, change].findAll().any(isExtended) || [kt, javac].any { !it.enabled } || [kt, ksp, javac].any { it && it.onlyIf.specs.count { !it.spec.class.name.startsWith('com.google.devtools.ksp.') } > 1 } ||
-                jar && (hasRules(jar.rootSpec) || jar.actions.size() > 1 || needs[jar]?.any { it.project != module }) || isProfiled(change) || !visitorsOf(change).every { plain(change, it) } ||
+                jar && (hasRules(jar.rootSpec) || !isPlain(jar) || needs[jar]?.any { it.project != module }) || isProfiled(change) || !visitorsOf(change).every { plain(change, it) } ||
                 javac.javaCompiler.present && javac.javaCompiler.get().metadata.installationPath.asFile.canonicalFile != new File(System.getProperty('java.home')).canonicalFile) notOurs << module.path
             def processors = ksp?.enabled && !ksp.kspConfig.processorClasspath.empty
             def build = module.layout.buildDirectory.get().asFile
@@ -515,10 +517,10 @@ gradle.projectsEvaluated {
         // The usual jar of a module without Android, and its resources if they take nothing but those of KSP, which `bloody` adds too.
         def usual = found.findAll { it?.jar }.collectMany { m ->
             def resources = seen.find { it.project == m.project && it.name == 'processResources' }
-            def onlyKsp = resources?.enabled && resources.actions.size() == 1 && resources.onlyIf.specs.size() < 2 && !hasRules(resources.mainSpec) && needs[resources].every { it in m.tasks && it.class.simpleName == 'KspAATask_Decorated' }
+            def onlyKsp = resources && isPlain(resources) && !hasRules(resources.mainSpec) && needs[resources].every { it in m.tasks && it.class.simpleName == 'KspAATask_Decorated' }
             [m.project.tasks.named('jar').get()] + (onlyKsp ? [resources] : [])
         }
-        (seen.findAll(isCustom) - usual).each { task ->
+        (seen.findAll { isCustom(it) || it.name == 'processResources' } - usual).each { task ->
             def some = used([task]) - theirs
             if (some) notOurs << task.path
             some.each { leave(it) }
