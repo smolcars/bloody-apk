@@ -65,7 +65,9 @@ public final class Resources {
                 Path merged = Files.createDirectories(work.resolve("names"));
                 merge(settings, false, merged, CopyToOutputDirectoryResourceCompilationService.INSTANCE);
                 Path file = work.resolve("names.txt");
-                SymbolIo.writeRDef(ResourceDirectoryParser.parseResourceSourceSetDirectory(merged.toFile(), IdProvider.Companion.constant(), platform, "local", true, LOG), file);
+                SymbolTable found = SymbolTable.builder().tablePackage("local").build();
+                for (File folder : List.of(merged.toFile(), new File(one(settings, "graphs")))) found = found.merge(ResourceDirectoryParser.parseResourceSourceSetDirectory(folder, IdProvider.Companion.constant(), platform, "local", true, LOG));
+                SymbolIo.writeRDef(found, file);
                 return SymbolIo.readRDef(file);
             } catch (Exception e) {
                 throw new CompletionException(e);
@@ -130,6 +132,9 @@ public final class Resources {
         for (String arg : settings.get("link")) link.add(arg.replace(work.resolveSibling("new") + "/", work + "/"));
         // `aapt2` decides by the order of these, and the app's own come after those of its libraries.
         for (Path file : files.values()) link.addAll(List.of("-R", file.toString()));
+        try (var graphs = Files.list(Path.of(one(settings, "compiled-graphs")))) {
+            for (Path file : graphs.filter(Files::isRegularFile).sorted().toList()) link.addAll(List.of("-R", file.toString()));
+        }
         commands.add(link);
         aapt2(one(settings, "aapt2"), commands, work);
         Set<Path> used = Set.copyOf(files.values());
@@ -166,6 +171,9 @@ public final class Resources {
         return settings.get(name).get(0);
     }
 
+    /** The plugin's own list of files to leave out. Gradle makes the navigation graphs, because it needs them for the manifest too. */
+    static final String IGNORED = "!.svn:!.git:!.ds_store:!*.scc:.*:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~:!<dir>navigation";
+
     static void merge(Map<String, List<String>> settings, boolean libraries, Path out, ResourceCompilationService compiler) throws Exception {
         ResourceMerger merger = new ResourceMerger(Integer.parseInt(one(settings, "min")));
         List<ResourceSet> sets = new ArrayList<>();
@@ -173,7 +181,7 @@ public final class Resources {
             String[] parts = line.split("\t");
             boolean library = parts[1].equals("true");
             if (library && !libraries) continue;
-            ResourceSet set = new ResourceSet(parts[0], ResourceNamespace.RES_AUTO, null, true, null);
+            ResourceSet set = new ResourceSet(parts[0], ResourceNamespace.RES_AUTO, null, true, IGNORED);
             set.setFromDependency(library);
             // Everything else in a library is compiled already.
             if (library) set.setAllowedFolderPrefix("values");

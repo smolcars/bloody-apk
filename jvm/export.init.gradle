@@ -946,7 +946,6 @@ gradle.projectsEvaluated {
                 if (app.providers.gradleProperty('android.precompileDependenciesResources').orNull?.equalsIgnoreCase('false')) slow << 'android.precompileDependenciesResources=false'
                 if (!merge.resourcesComputer.validateEnabled.get()) slow << 'turning off the checks of resources'
                 if (l.useStableIds.get()) slow << 'stable resource IDs'
-                if (l.navigationUpdatedFolder.asFileTree.files) slow << 'navigation graphs'
                 if (compileR.is(link) || !compileR.get().nonTransitiveRClass.get()) slow << 'android.nonTransitiveRClass=false'
 
                 def sets = merge.resourcesComputer.compute(true, null, merge.renderscriptGeneratedResDir)
@@ -965,6 +964,7 @@ gradle.projectsEvaluated {
                 recipe.addAll(aapt('v2.AaptV2CommandBuilder').makeLinkCommand(config).collect { "link=$it" })
                 recipe << "aapt2=${l.aapt2.aapt2DaemonBuildService.get().getAapt2ExecutablePath(l.aapt2)}"
                 recipe.addAll(l.dependenciesFileCollection.files.collect { "symbols=$it" })
+                recipe << "graphs=${app.tasks.named("process${cap}NavigationResources").get().outputDir.get()}" << "compiled-graphs=${l.navigationUpdatedFolder.get()}"
                 recipe << "platform=${compileR.get().platformAttrRTxt.singleFile}"
                 recipe << "package=${l.namespace.get()}" << "min=${merge.minSdk.get()}" << "final=${l.useFinalIds.get()}"
                 recipe << "crunch=$merge.crunchPng" << "pseudo=${merge.pseudoLocalesEnabled.get()}"

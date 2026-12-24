@@ -27,7 +27,7 @@ stops and tells you why, so you never get a wrong build.
 | Compile Java | ✅ Works, all of the app's Java at once |
 | Hilt, and other plugins that change compiled classes | ✅ Works for Hilt, Firebase Performance and test coverage |
 | Turn compiled code into an APK, sign and install it | ✅ Works for debug builds |
-| Build the resources: texts, layouts, images | ✅ Works, but Gradle still does it for some apps, such as those with data binding or navigation graphs, and in apps with view binding after an edit to the views in a layout or their IDs |
+| Build the resources: texts, layouts, images | ✅ Works, but Gradle still does it for some apps, such as those with data binding, after an edit to a navigation graph, and in apps with view binding after an edit to the views in a layout or their IDs |
 | Run unit tests | ✅ Works with JUnit 4 and Robolectric, but not yet in apps with Hilt or other plugins that change compiled classes |
 | Manifest | Gradle still does this |
 | Apps with more than one module | ✅ Works, but Gradle still compiles the other modules if one of them has no Kotlin or does something unusual, and it still builds their resources |
