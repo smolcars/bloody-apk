@@ -104,7 +104,7 @@ test "java: only what is inside of methods doesn't count" {
     let found = java_shape(full)
     assert found.text == outline
     assert found.names == ["A", "Note", "E", "P$", "I"]
-    for odd in ["String s = \"\\u007d\";", "String s = \"\\uu0022\";", "String s = \"\\u000A\";", "int \\u00e9;"] { assert java_shape("class A { $odd void f() { g(); } }").names == ["*"] }
+    for odd in ["String s = \"\\u007d\";", "String s = \"\\uu0022\";", "String s = \"\\u000A\";", "int \\u00e9;", "int i = (A\\u00e9.C);"] { assert java_shape("class A { $odd void f() { g(); } }").names == ["*"] }
     assert java_shape("class A { String s = \"\\u0000\\u0019\\u1004\\u00e9\"; void f() { g(); } }").names == ["A"]
     assert java_shape("class A { void f() { g();").names == ["*"]
     assert java_shape("class $$Flags {}").names == ["$$Flags"]

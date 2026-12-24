@@ -115,8 +115,6 @@ fn java_outline(text: str) -> Outline fails { NotFound } {
             i = end
             continue
         }
-        // Part of a name.
-        if token == "\\" { fail NotFound {} }
         let keyword = last == "class" || last == "interface" || last == "enum" || last == "record"
         if keyword && (is_word(t[i]) || t[i] == '$') { names.push(token.clone()) }
         match token {
@@ -374,6 +372,8 @@ fn token_end(t: [u8], i: u64, java: bool = false) -> u64 fails { NotFound } {
     }
     match c {
         '"' => return string_end(t, i, java)?
+        // Part of a name.
+        '\\' if java => fail NotFound {}
         // `$$"..."` strings have their own rule for what is code inside.
         '$' => fail NotFound {}
         '`' | '\'' => {

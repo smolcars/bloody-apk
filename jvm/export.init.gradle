@@ -4,6 +4,10 @@
 // `-Pbloody.answer=FILE` makes all of the APK of a release, or if R8 shrinks it, and says in which folder. Otherwise it only says `debug`.
 // `-Pbloody.base=DIR -Pbloody.task=bloodyTests` says how to compile and run its unit tests, in the folder `tests` next to that.
 import groovy.json.JsonOutput
+import org.gradle.api.internal.artifacts.transform.DefaultTransformNodeDependency
+import org.gradle.api.internal.tasks.CachingTaskDependencyResolveContext
+import org.gradle.api.internal.tasks.WorkDependencyResolver
+import org.gradle.api.internal.tasks.WorkNodeAction
 
 def top = gradle
 while (top.parent) top = top.parent
@@ -244,8 +248,19 @@ gradle.projectsEvaluated {
     def visit
     // Some of a module's dependencies are only found out now, and only whoever holds the module may do that.
     def states = gradle.services.get(org.gradle.api.internal.project.ProjectStateRegistry)
+    // The tasks that have to run before a task. Gradle's own answer leaves out those behind a file that it converts on the way, such as the
+    // jar of a module without Android.
+    def allBefore = { task ->
+        def all = [] as LinkedHashSet, converted = [] as Set, todo = [task.taskDependencies]
+        def convert = [resolve: { t, node, found ->
+            if (node instanceof DefaultTransformNodeDependency) node.nodes.each { if (converted.add(it)) todo.addAll([it.inputArtifact, it.upstreamDependencies]) }
+            node instanceof DefaultTransformNodeDependency || node instanceof WorkNodeAction
+        }] as WorkDependencyResolver
+        while (todo) all.addAll(new CachingTaskDependencyResolveContext([WorkDependencyResolver.TASK_AS_TASK, convert]).getDependencies(task, todo.remove(0)))
+        all
+    }
     def needs = [:]
-    visit = { task -> if (seen.add(task)) (needs[task] = states.stateFor(task.project).fromMutableState { task.taskDependencies.getDependencies(task) }).each { visit(it) } }
+    visit = { task -> if (seen.add(task)) (needs[task] = states.stateFor(task.project).fromMutableState { allBefore(task) }).each { visit(it) } }
 
     def providedInputs = {
         def made = seen.collectMany { it.outputs.files.files } + [new File(props['bloody.build'])]
@@ -398,6 +413,7 @@ gradle.projectsEvaluated {
     def notOurs = [] as LinkedHashSet
     // How many modules Gradle compiles, and why.
     def left = ''
+    def theirs = [] as Set
     // Files of these modules that nothing here knows.
     def strange = [] as LinkedHashSet
     // Where the classes in a module's jar are once `bloody` compiles it, and that jar, which Gradle still puts its resources and `R` in.
@@ -426,9 +442,7 @@ gradle.projectsEvaluated {
         def found = ids.findAll { isHere(it) && it.projectPath != app.path }.collect { p ->
             def module = root.project(p.projectPath)
             def isKotlin = { it.project == module && it.class.name - '_Decorated' == 'org.jetbrains.kotlin.gradle.tasks.KotlinCompile' }
-            // Gradle converts the jars of modules without Android, and doesn't tell which tasks made them.
             def jar = module.tasks.names.contains('jar') ? module.tasks.named('jar').get() : null
-            if (jar && !seen.any(isKotlin)) visit(jar)
             def mine = seen.findAll { it.project == module }
             def kts = mine.findAll(isKotlin), javacs = mine.findAll { it instanceof JavaCompile }
             def ksps = mine.findAll { it.class.simpleName == 'KspAATask_Decorated' }, changes = mine.findAll { it.class.simpleName == 'TransformClassesWithAsmTask_Decorated' }
@@ -472,8 +486,6 @@ gradle.projectsEvaluated {
         }
         def tools = seen.collectMany { it instanceof JavaCompile ? it.options.annotationProcessorPath?.files ?: [] : it.class.simpleName == 'KspAATask_Decorated' ? it.kspConfig.processorClasspath.files : [] }*.path + toolsOfTests*.path
         notOurs.addAll(found.findAll { m -> m && tools.any { it.startsWith(m.build) } }*.project*.path)
-        def users = seen.findAll { it.project != app && (it instanceof JavaCompile || it.class.simpleName == 'KotlinCompile_Decorated') }*.project - found*.project
-        notOurs.addAll(users*.path)
         // Emptied below.
         def makes = { it.outputs.files.files.every { f -> under(f, [new File(props['bloody.build'])]) } }
         notOurs.addAll(found.findAll { it && !it.tasks.every(makes) }*.project*.path)
@@ -485,22 +497,18 @@ gradle.projectsEvaluated {
             tasks.each { add(it) }
             found.findAll { it && it.tasks.any { it in all } }*.project*.path
         }
-        // Gradle can only compile a module after everything that it uses. The tasks don't tell all of it, because Gradle converts some jars. The
-        // graph knows what replaces a library, and what a module declares also has what it only compiles with.
-        def graph = [v.runtimeConfiguration, v.compileConfiguration].collectMany { it.incoming.resolutionResult.allComponents }.findAll { isHere(it.id) }
-        def theirs = [] as Set
+        def usedBy = { path -> used(seen.findAll { it.project.path == path }) }
+        def users = seen.findAll { it.project != app && (it instanceof JavaCompile || it.class.simpleName == 'KotlinCompile_Decorated') }*.project - found*.project
+        notOurs.addAll(users*.path.unique().findAll(usedBy))
+        // Gradle converts a library together with the modules that it uses.
+        notOurs.addAll([v.runtimeConfiguration, v.compileConfiguration].collectMany { it.incoming.resolutionResult.allDependencies }.findAll { !isHere(it.from.id) && it.hasProperty('selected') && isHere(it.selected.id) }*.selected*.id*.projectPath)
+        // Gradle can only compile a module after everything that it uses.
         def leave
-        leave = { path ->
-            if (!theirs.add(path)) return
-            def next = graph.findAll { it.id.projectPath == path }.collectMany { it.dependencies }.findAll { it.hasProperty('selected') && isHere(it.selected.id) }*.selected*.id*.projectPath
-            def project = root.project(path)
-            states.stateFor(project).applyToMutableState {
-                next += project.configurations.findAll { !(it.name =~ /^(androidTest|test)/) }.collectMany { it.dependencies.withType(ProjectDependency)*.path }
-            }
-            (used(seen.findAll { it.project.path == path }) + next).each { leave(it) }
-        }
+        leave = { path -> if (theirs.add(path)) usedBy(path).each { leave(it) } }
         (clash.exists() ? ids.findAll(isHere)*.projectPath : notOurs.toList()).each { leave(it) }
-        seen.findAll { isCustom(it) && !(it.class.simpleName in ['Jar_Decorated', 'ProcessResources_Decorated']) }.each { task ->
+        // Those that every module without Android has.
+        def usual = found.findAll { it?.jar }.collectMany { m -> ['jar', 'processResources'].collect { m.project.tasks.named(it).get() } }
+        (seen.findAll(isCustom) - usual).each { task ->
             def some = used([task]) - theirs
             if (some) notOurs << task.path
             some.each { leave(it) }
@@ -805,6 +813,19 @@ gradle.projectsEvaluated {
          packed: changesOf(transform?.get(), everywhere())]
     }
 
+    // The files that the classes in a dex file come from.
+    def classesIn = { file ->
+        def dex = java.nio.ByteBuffer.wrap(file.bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        (0..<dex.getInt(0x60)).collect { i ->
+            def type = dex.getInt(dex.getInt(0x64) + 32 * i), name = dex.getInt(dex.getInt(0x44) + 4 * type), at = dex.getInt(dex.getInt(0x3c) + 4 * name)
+            // Its length comes first.
+            while (dex.get(at++) < 0) {}
+            def end = at
+            while (dex.get(end)) end++
+            new String(dex.array(), at + 1, end - at - 2, 'UTF-8') + '.class'
+        }
+    }
+
     app.tasks.register('bloodyBase') { t ->
         t.dependsOn(pkg)
         t.dependsOn { visit(app.tasks.named("assemble$cap").get()); findModules(); [] }
@@ -860,6 +881,10 @@ gradle.projectsEvaluated {
             }
             lines << "set\tbase=$base/app.apk"
             withoutResources(forAll(pkg.get().outputDirectory), new File(base, 'app.apk'))
+            // Gradle refuses a class that two modules have, but doesn't see the ones in `modules`.
+            def merged = named(["mergeLibDex$cap"])*.get().collectMany { it.outputs.files.asFileTree.files }.findAll { it.name.endsWith('.dex') }
+            new File(base, 'theirs').text = left ? merged.collectMany(classesIn).join('\n') : ''
+            lines << "set\ttheirs=$base/theirs"
             lines << "set\tmin=${params.minSdkVersion.get()}"
             params.desugarBootclasspath.files.each { lines << "set\tboot=$it" }
             // The other modules are only there to compile with, so nothing else tells the dex compiler about them.

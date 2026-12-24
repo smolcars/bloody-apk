@@ -751,7 +751,9 @@ public final class Worker {
             classes.putAll(change(plugins, classes, r.settings.get("classes"), r.work));
         }
         // Those of the other modules are finished.
+        Set<String> own = Set.copyOf(classes.keySet());
         for (String entry : r.settings.getOrDefault("module", List.of())) add(classes, others, twice, excludes, entry);
+        for (String name : Files.readAllLines(Path.of(r.setting("theirs")))) if (classes.containsKey(name) && !own.contains(name)) throw new IOException("the app has two files " + name);
         for (String name : ZipArchive.listEntries(Path.of(r.setting("base"))).keySet()) if (others.containsKey(name)) twice.add(name);
         if (!twice.isEmpty()) {
             out.write("more than one part of the app has these files: " + String.join(", ", twice) + "\n");
