@@ -101,7 +101,7 @@ fn sync(at: Paths, known: Vec<Input> = []) needs { std.sys.Process, std.sys.Fs, 
     if setup_touched(at, inputs, began) || gone || !same {
         // Such as a code generator that writes to a folder it also reads. It has nothing left to write the second time.
         if known.is_empty() { return sync(at, after)? }
-        fail Failed { message: "the project's setup changed while Gradle was reading it; run it again" }
+        fail changed_meanwhile("the project's setup")
     }
     std.sys.Fs.write_atomic(inputs_path(at), std.bytes.of_str("$head\n$setup$stamps"))?
 
@@ -136,6 +136,10 @@ fn fingerprints(at: Paths, inputs: [Input]) -> str needs { std.sys.Fs, std.sys.E
     let out = ""
     for i in inputs { out.push("${i.kind}\t${i.name}\t${fingerprint(at, i)?}\n") }
     move out
+}
+
+fn changed_meanwhile(what: str) -> Failed {
+    Failed { message: "$what changed while Gradle was reading it; run it again. If this happens every time, the project's own build changes its files, and bloody doesn't support that yet" }
 }
 
 /// Whether one of these was written, replaced or removed, even if everything looks the way it did before.

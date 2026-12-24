@@ -38,12 +38,12 @@ fn settled(at: Paths, dir: str, lists: [str], began: std.time.Timestamp) -> Vec<
     let inputs = [inputs_in(std.path.join(dir, l))? for l in lists]
     let stamps = [fingerprints(at, i)? for i in inputs]
     if setup_touched(at, saved_inputs(read_own(inputs_path(at))?), began) || !is_synced(at)? {
-        fail Failed { message: "the project's setup changed while Gradle was reading it; run it again" }
+        fail changed_meanwhile("the project's setup")
     }
     for list in inputs {
         for i in list {
             if i.kind == "process" { warn("what this prints:", i.name) }
-            if is_path(i) && touched_since(i.name, began) { fail Failed { message: "${i.name} changed while Gradle was reading it; run it again" } }
+            if is_path(i) && touched_since(i.name, began) { fail changed_meanwhile(i.name) }
         }
     }
     move stamps
