@@ -1,6 +1,6 @@
 namespace bloody
 
-fn src(path: str, hash: str) -> Source { Source { path: path.clone(), stamp: "1:1", hash: hash.clone(), shape: hash.clone(), names: "" } }
+fn src(path: str, hash: str) -> Source { Source { path: path.clone(), stamp: "1:1", hash: hash.clone(), shape: hash.clone(), names: "", members: "" } }
 
 fn state(sources: Vec<Source>) -> State { State { args: "a", classpath: "c", sources: sources.clone() } }
 
@@ -33,7 +33,58 @@ test "a changed Java file takes the Kotlin files along that may use it" {
         // The value goes from a class through another one to its subclass.
         std.sys.write_text("Values.java", "class Values { static final boolean COPY = BuildConfig.DEBUG; }")?
         std.sys.write_text("Child.java", "class Child extends Values {}")?
-        assert affected("one/BuildConfig.java", ["Child.java", "Values.java", "b.kt"]) == ["b.kt"]
+        std.sys.write_text("c.kt", "val c = COPY")?
+        assert affected("one/BuildConfig.java", ["Child.java", "Values.java", "b.kt", "c.kt"]) == ["c.kt"]
+    }
+}
+
+fn base(members: str) -> str { "package a; import b.T; abstract class Base { int size() { return 1; } $members }" }
+
+fn base_source(text: str) -> Source { Source { names: "Base", members: members_of(java_shape(text).text), ..src("Base.java", hash_of(text)) } }
+
+/// The Kotlin files that a change to `Base.java` takes along.
+fn moved(old: str, now: str, files: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let sources = [src(f, "1") for f in files]
+    sources.push(base_source(now))
+    std.sys.write_text("Base.java", now) ?? ()
+    let c = Changes { modified: ["Base.java"], removed: [] }
+    c.add_users([base_source(old)], sources)
+    [f.clone() for f in c.modified if f != "Base.java"]
+}
+
+test "a changed Java class takes along what uses the change through one below it" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("Child.java", "class Child extends a.Base<X> implements Y {}")?
+        std.sys.write_text("Open.kt", "import a.Child as C\nabstract class Open(val b: Int) : C()")?
+        std.sys.write_text("Below.kt", "class Below : Open(1)")?
+        std.sys.write_text("name.kt", "fun name(x: Holder) = with(x.child()) { \"$$title\" }")?
+        std.sys.write_text("other.kt", "class Other(val name: Name) : Thing { fun title2() = subtitle }")?
+        let all: Vec<str> = ["Child.java", "Open.kt", "Below.kt", "name.kt", "other.kt"]
+        assert moved(base(""), base("abstract String getTitle();"), all) == ["Open.kt", "Below.kt", "name.kt"]
+        assert moved(base("T title;"), base("T title;").replace("b.T", "c.T"), all) == ["Open.kt", "Below.kt", "name.kt"]
+        assert moved(base("int a;"), base("int a; /** b */"), all) == ["Open.kt", "Below.kt"]
+        // An operator, and what it extends itself.
+        assert moved(base(""), base("int plus(int x) { return x; }"), all).len() == 4
+        assert moved(base(""), base("").replace("Base {", "Base extends Z {"), all).len() == 4
+        // A constant that comes from there through two others.
+        std.sys.write_text("Grandchild.java", "class Grandchild extends Child {}")?
+        std.sys.write_text("Copy.java", "class Copy { static final int COPY = Grandchild.K; }")?
+        std.sys.write_text("copy.kt", "val c = Copy.COPY")?
+        assert moved(base("static final int K = 1;"), base("static final int K = 2;"), ["Child.java", "Grandchild.java", "Copy.java", "copy.kt", "other.kt"]) == ["copy.kt"]
+        // A new class and one below it only matter to what names them, unless a file that stays the same could mean one of them.
+        let new = "class Low extends Mid {} abstract class Mid { abstract int size(); }"
+        std.sys.write_text("Low.java", new)?
+        std.sys.write_text("Star.java", "import b.*; class Star { Mid mid() {} }")?
+        std.sys.write_text("size.kt", "fun size(x: Holder) = x.child().size")?
+        std.sys.write_text("low.kt", "val low = Low()")?
+        let low = Source { names: "Low Mid", members: members_of(new), ..src("Low.java", "1") }
+        for (java, taken) in [("Child.java", "Low.java low.kt"), ("Star.java", "Low.java size.kt low.kt")] {
+            let c = Changes { modified: ["Low.java"], removed: [] }
+            c.add_users([], [src(java, "1"), low.clone(), src("size.kt", "1"), src("low.kt", "1")])
+            assert std.text.join(c.modified, " ") == taken
+        }
+        // One that failed to compile in between counts from both sides.
+        assert either("a#1 b#1", "a#1 b#2 c#1") == "a#1 b#- b#- c#-"
     }
 }
 
@@ -53,10 +104,78 @@ test "java: only what is inside of methods doesn't count" {
     let found = java_shape(full)
     assert found.text == outline
     assert found.names == ["A", "Note", "E", "P$", "I"]
-    assert found.parents == ["B", "{"]
     assert java_shape("class A { String s = \"\\u007d\"; void f() { g(); } }").names == ["*"]
     assert java_shape("class A { void f() { g();").names == ["*"]
     assert java_shape("class $$Flags {}").names == ["$$Flags"]
+    let api = java_api(outline)?
+    assert api.types[0] == Type { name: "A", face: false, parents: ["B"] }
+    assert [t.name.clone() for t in api.types] == ["A", "Note", "E", "P$", "I"]
+    assert std.text.join([m.split("#")[0].clone() for m in api.members], " ") == "{A f A static v r { value { X Y { P {I c s"
+    assert api.constants == ["v", "s"]
+    assert java_api("class A { @N(\"private x\") int a = 1, b = f(2), c; private int d = 1; }")?.constants == ["a", "b", "c"]
+    assert java_api("class A { Map<K, V[]> m, n[][] = {{}}; @a.B(1) final int[] f() {} }")?.members.len() == 5
+    // Which name comes before the brackets isn't looked for.
+    assert std.text.join([m.split("#")[0].clone() for m in java_api("class A { int a @M [], b @N(1) [] = {}, c; String @M [] d; }")?.members], " ") == "{A { { c d"
+}
+
+test "java: the same method in two classes of a file is two members" {
+    let api = java_api("class A extends C { int f() {} } class B extends C { int f() {} }")?
+    assert api.members[1].starts_with("f#") && api.members[3].starts_with("f#") && api.members[1] != api.members[3]
+}
+
+test "words: a sign after a name in a Kotlin text isn't part of it" {
+    let words: Set<str> = ["price"]
+    assert has_word("\"$$price€\"", words) && !has_word("prices", words)
+}
+
+test "java: `record` is a class only before a name" {
+    let api = java_api("class A { static final int record = B.K; int record() {} record R(int a) {} }")?
+    assert api.constants == ["record"] && api.types.len() == 2
+}
+
+test "java: Kotlin code that names nothing that changed is still found" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("s")?
+        let star = "package a; import java.util.*; class S extends Date {}"
+        // The file before and after, what other files have, and what is in the Kotlin file.
+        for (before, after, java, kotlin) in [
+            ("package a; class DATE {}", "package a; class Date {}", star.clone(), "fun f(h: H) = h.s().time"),
+            ("package c; class Date {}", "package a; class Date {}", star, "fun f(h: H) = h.s().time"),
+            ("class $$A {}", "class $$B {}", "class S extends $$B {}", "fun f(h: H) = h.s().time"),
+            ("class A { int f() {} }", "class A { long f() {} }", "class S extends\\u0020A {}", "fun f(h: H) = h.s().time"),
+            ("class A { static final int K = 1; }", "class A { static final int K = 2; }", "class V { static final int COPY = Sub.K; }", "open class Sub : A()\nval v = V.COPY"),
+            ("class A { static final int K = 1; }", "class A { static final int K = 2; }", "class V { static final int COPY = Sub.K; }", "object Sub : A()"),
+            ("class A { static final int K = 1; }", "class A { static final int K = 2; }", "class V { static final int COPY = Sub.K; }", "import a.A\tas `P`\nclass Sub : P()"),
+            ("class A { static final int K = 1; }", "class A { static final int K = 2; }", "class V { static final int COPY = Sub.K; }", "open class Mid : A()\nclass Sub : Other()"),
+            ("package a; class Old {}", "package a; class Date {}", "class S extends Sub {}", "import java.util.*\nopen class Sub : Date()"),
+            // Two classes with the same name in other packages.
+            ("class A { static final int K = 1; }", "class A { static final int K = 2; }", "class V { static final int COPY = b.V.K; }", "open class V : A()"),
+        ] {
+            for comment in ["", "/** a */"] {
+                std.sys.write_text("s/D.java", before)?
+                std.sys.write_text("s/S.java", java)?
+                std.sys.write_text("s/U.kt", kotlin)?
+                std.sys.write_text("s/T.kt", "typealias Other = Mid")?
+                std.sys.write_text("s/V.kt", "val v = V.COPY; fun f(h: H) = h.s().time")?
+                let old = scan(["s"], [])?
+                std.sys.write_text("s/D.java", after)?
+                // The other file can change too.
+                std.sys.write_text("s/S.java", "$comment$java")?
+                let changes = Changes { modified: if comment.is_empty() { ["s/D.java"] } else { ["s/D.java", "s/S.java"] }, removed: [] }
+                changes.add_users(old, scan(["s"], [])?)
+                assert changes.modified.contains("s/V.kt")
+            }
+        }
+    }
+}
+
+test "the classes in Kotlin code and what they extend" {
+    let types = kotlin_types("import a.B as C\nclass A<T : X>(val y: Y) : C(1), D by make { Q }, E\nfun interface F : G { val x: H }\nval k = K::class")?
+    assert types[0].parents.contains("E") && types[0].parents.contains("B") && !types[0].parents.contains("Y")
+    assert types[1].name == "F" && types[1].face && types[1].parents.contains("G") && !types[1].parents.contains("H")
+    assert types.len() == 2
+    let others = kotlin_types("val a = object : A {}\nobject B : C()\nclass D { companion object : E(); val f = g as F }\ntypealias G = @I(J::class) (H)")?
+    assert [t.name.clone() for t in others] == ["Companion", "B", "D", "Companion", "G"] && others[3].parents.contains("E") && others[2].parents.is_empty() && others[4].parents.contains("H")
 }
 
 test "an interrupted edit stays changed after its old text comes back" {

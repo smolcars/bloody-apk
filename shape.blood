@@ -85,13 +85,11 @@ pub struct Outline {
     pub text: str
     /// The classes in it, or `*` for any.
     pub names: Vec<str>
-    /// What those extend and implement.
-    pub parents: Vec<str>
     /// Whether anything in it has a value, which can be a constant.
     pub values: bool
 }
 
-fn Outline.of(text: str) -> Outline { Outline { text: text.clone(), names: [], parents: [], values: true } }
+fn Outline.of(text: str) -> Outline { Outline { text: text.clone(), names: [], values: true } }
 
 /// The same as `shape` for Java, whose methods never have a type that depends on what is in them.
 fn java_shape(text: str) -> Outline { (try java_outline(text)).ok() ?? Outline { names: ["*"], ..Outline.of(text) } }
@@ -102,14 +100,12 @@ fn java_outline(text: str) -> Outline fails { NotFound } {
     let t = std.bytes.of_str(text)
     let out = ""
     let names: Vec<str> = []
-    let parents: Vec<str> = []
     let values = false
     let kept: u64 = 0
     let i: u64 = 0
     let last = ""
     // What the declaration up to here is, if not a method.
     let class = false
-    let inherits = false
     let value = false
     while i < t.len() {
         let end = token_end(t, i, true)?
@@ -120,10 +116,8 @@ fn java_outline(text: str) -> Outline fails { NotFound } {
         }
         let keyword = last == "class" || last == "interface" || last == "enum" || last == "record"
         if keyword && (is_word(t[i]) || t[i] == '$') { names.push(token.clone()) }
-        if inherits { parents.push(token.clone()) }
         match token {
             "class" | "interface" | "enum" | "record" => class = true
-            "extends" | "implements" => inherits = class
             "=" => {
                 value = true
                 values = true
@@ -143,7 +137,6 @@ fn java_outline(text: str) -> Outline fails { NotFound } {
             }
             "{" => {
                 class = false
-                inherits = false
                 value = false
             }
             _ => {}
@@ -152,8 +145,172 @@ fn java_outline(text: str) -> Outline fails { NotFound } {
         i = end
     }
     out.push(text[kept..])
-    Outline { text: out, names, parents, values }
+    Outline { text: out, names, values }
 }
+
+/// A class, with every word in what it extends and implements.
+@derive(Eq, Show)
+pub struct Type {
+    pub name: str
+    pub face: bool
+    pub parents: Vec<str>
+}
+
+/// What the outline of a Java file declares.
+pub struct Api {
+    pub types: Vec<Type>
+    /// The name of each member and a hash of its declaration, like `size#1f`. What comes before the body of a class has the name `{`,
+    /// with that of the class if it isn't inside of another one, `{package` or nothing after it for anything else.
+    pub members: Vec<str>
+    /// What each of these is a hash of.
+    pub texts: Vec<str>
+    /// The names of those that can be a constant for other code.
+    pub constants: Vec<str>
+}
+
+fn java_api(text: str) -> Api fails { NotFound } {
+    let t = std.bytes.of_str(text)
+    let api = Api { types: [], members: [], texts: [], constants: [] }
+    // The classes around the declaration that starts here.
+    let outer: Vec<str> = []
+    let imports: Vec<(str, str)> = []
+    let start = Declaration.new()
+    let d = start.clone()
+    let i: u64 = 0
+    while i < t.len() {
+        let end = token_end(t, i, true)?
+        let token = text[i..end]
+        if token == " " || token == "\t" || token == "\r" || token == "\n" || token.starts_with("//") || token.starts_with("/*") {
+            i = end
+            continue
+        }
+        // Names come before one of these. So do the types in `Map<K, V>` and annotations with arguments.
+        let after_name = token == "(" || token == "=" || token == "," || token == ";" || token == "}" || token == "{" && d.names.is_empty()
+        // In a value, only another variable is one: `int a = 1, b = c`.
+        let is_name = (!d.value || token == "=" || d.before == ",") && is_name_at(std.bytes.of_str(d.last), 0)
+        // The brackets of an array can come after the name, with annotations in between. Then it can be any.
+        if after_name && d.angles == 0 && d.before != "@" && (is_name || d.last == "]") { d.names.push(if is_name { d.last.clone() } else { "{" }) }
+        if d.class && (d.last == "class" || d.last == "interface" || d.last == "enum" || d.last == "record") { api.types.push(Type { name: token.clone(), face: d.last == "interface", parents: [] }) }
+        if d.inherits && token != "{" { api.types[api.types.len() - 1].parents.push(token.clone()) }
+        if token == "(" || token == "{" && !d.class { end = group_end(t, i, true)? }
+        if token == ";" || token == "}" || token == "{" && (d.class || !d.value && d.last != "default") {
+            api.add(d, outer, mut imports)
+            if token == "{" && d.class { outer.push(api.types[api.types.len() - 1].name.clone()) }
+            if token == "}" { let _ = (try outer.pop()).ok() }
+            d = start.clone()
+            i = end
+            continue
+        }
+        match token {
+            // `Type.class` is a value, and `record` can also be a name.
+            "class" | "interface" | "enum" if d.last != "." => d.class = true
+            "record" => d.class = d.class || !d.value && is_name_at(t, skip_blank(t, end)?.0)
+            "extends" | "implements" => d.inherits = d.class
+            "private" => d.hidden = true
+            "=" => {
+                d.value = true
+                d.angles = 0
+            }
+            "<" if !d.value => d.angles += 1
+            ">" if d.angles > 0 => d.angles -= 1
+            _ => {}
+        }
+        d.text.push("${text[i..end]} ")
+        d.before = d.last.clone()
+        d.last = token.clone()
+        i = end
+    }
+    move api
+}
+
+/// A declaration up to some point in it, with its last two words or characters.
+struct Declaration {
+    text: str
+    names: Vec<str>
+    before: str
+    last: str
+    angles: u64
+    class: bool
+    inherits: bool
+    hidden: bool
+    value: bool
+}
+
+fn Declaration.new() -> Declaration { Declaration { text: "", names: [], before: "", last: "", angles: 0, class: false, inherits: false, hidden: false, value: false } }
+
+fn Api.add(mut api: Api, d: Declaration, outer: Vec<str>, mut imports: Vec<(str, str)>) {
+    if d.text.is_empty() { return }
+    let import_ = d.text.starts_with("import ")
+    if import_ && d.names.len() == 1 {
+        imports.push((d.names[0].clone(), d.text.clone()))
+        return
+    }
+    // The same words can mean something else in another class or with other imports.
+    let text = "${std.text.join(outer, ".")} ${d.text}"
+    for (name, line) in imports { if d.text.contains(name) { text.push(line) } }
+    let hash = hash_of(text)[..16]
+    if d.class || import_ || d.names.is_empty() || d.text.starts_with("package ") {
+        let top = if d.text.starts_with("package ") { "package" } else if d.class && outer.is_empty() { api.types[api.types.len() - 1].name.clone() } else { "" }
+        api.members.push("{$top#$hash")
+        api.texts.push(text)
+        return
+    }
+    let constant = d.value && !d.hidden && (["boolean", "byte", "short", "int", "long", "char", "float", "double", "String"].any { t => d.text.contains("$t ") })
+    for n in d.names {
+        api.members.push("$n#$hash")
+        api.texts.push(text.clone())
+        if constant { api.constants.push(n.clone()) }
+    }
+}
+
+fn is_name_at(t: [u8], i: u64) -> bool { is_word(peek(t, i)) || peek(t, i) == '$' }
+
+/// The classes and type aliases in Kotlin code, with at least the words in what each extends, implements or stands for.
+fn kotlin_types(text: str) -> Vec<Type> fails { NotFound } {
+    let t = std.bytes.of_str(text)
+    let out: Vec<Type> = []
+    // Those of imports that give a class another name, like `import a.Base as Parent`. They come before all classes, unlike most casts.
+    let renamed: Vec<str> = []
+    let i: u64 = 0
+    let last = ""
+    while true {
+        i = skip_blank(t, i)?.0
+        if i >= t.len() { break }
+        let end = token_end(t, i)?
+        let token = text[i..end]
+        i = end
+        if last == "as" && out.is_empty() { renamed.push(plain(token).to_owned()) }
+        if token == "as" && out.is_empty() { renamed.push(plain(last).to_owned()) }
+        // `Type::class` isn't one.
+        if (token == "class" || token == "interface" || token == "object" || token == "typealias") && last != ":" {
+            let words: Vec<str> = []
+            // `by` can have any code after it.
+            let by = false
+            let j = end
+            while true {
+                j = skip_blank(t, j)?.0
+                if j >= t.len() { break }
+                let next = text[j..token_end(t, j)?]
+                // An annotation can have a `Type::class` in it.
+                let literal = words.len() > 0 && words[words.len() - 1] == ":"
+                if !by && !literal && (next == "{" || next == "}" || next == "fun" || next == "val" || next == "var" || next == "class" || next == "interface" || next == "object" || next == "typealias") { break }
+                if next == "by" { by = true }
+                words.push(plain(next).to_owned())
+                // The parameters of a constructor say nothing about what the class extends.
+                j = if next == "(" && !by && token != "typealias" { group_end(t, j)? } else { token_end(t, j)? }
+            }
+            // One in an expression has no name, but it does no harm to give it that of a `companion object`.
+            if words.len() > 0 && words[0] == ":" { words[0] = "Companion" }
+            if words.len() > 0 { out.push(Type { name: words[0].clone(), face: token == "interface", parents: [w.clone() for w in words[1..]] }) }
+        }
+        last = token.clone()
+    }
+    for each in mut out { each.parents.append_move(renamed.clone()) }
+    move out
+}
+
+/// A Kotlin name without the backticks that it can have around it.
+fn plain(name: str) -> view str from { name } { if name.starts_with("`") { name[1..name.len() - 1] } else { name } }
 
 /// Whether the code between `from` and `to` declares something a processor could look up, or annotates anything.
 fn declares(text: str, t: [u8], from: u64, to: u64) -> bool fails { NotFound } {

@@ -596,7 +596,7 @@ public final class Worker {
         Set<String> moved = full ? Set.of() : moved(old, types);
         for (Path source : moved.isEmpty() ? List.<Path>of() : r.sources) {
             if (r.modified.contains(source.toFile())) continue;
-            if (Stream.of(Files.readString(source).split("[^\\p{javaJavaIdentifierPart}]|\\$")).anyMatch(moved::contains)) r.modified.add(source.toFile());
+            if (Stream.of(Files.readString(source).split("[^\\p{javaJavaIdentifierPart}]|\\p{Sc}")).anyMatch(moved::contains)) r.modified.add(source.toFile());
         }
         Files.writeString(running, "");
         if (full) delete(r.work);

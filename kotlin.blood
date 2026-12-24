@@ -10,6 +10,8 @@ pub struct Source {
     pub shape: str
     /// The names of the classes in a Java file, or `*` for any.
     pub names: str
+    /// What those declare, as in `Api.members`.
+    pub members: str
 }
 
 /// Everything the last compile depended on.
@@ -25,7 +27,7 @@ const UNKNOWN: str = "-"
 
 fn Source.unknown(path: str) -> Source {
     // The stamp too, or the old one coming back would bring the unknown hash with it.
-    Source { path: path.clone(), stamp: UNKNOWN.clone(), hash: UNKNOWN.clone(), shape: UNKNOWN.clone(), names: "*" }
+    Source { path: path.clone(), stamp: UNKNOWN.clone(), hash: UNKNOWN.clone(), shape: UNKNOWN.clone(), names: "*", members: "" }
 }
 
 fn State.empty() -> State { State { args: UNKNOWN.clone(), classpath: UNKNOWN.clone(), sources: [] } }
@@ -35,11 +37,11 @@ fn State.parse(text: str) -> State {
     let lines = text.lines()
     if lines.len() == 0 { return out }
     let head = lines[0].split("\t")
-    if head.len() != 3 || head[0] != "bloody4" { return out }
+    if head.len() != 3 || head[0] != "bloody5" { return out }
     for i in 1..lines.len() {
         let f = lines[i].split("\t")
-        if f.len() != 5 { return State.empty() }
-        out.sources.push(Source { stamp: f[0].clone(), hash: f[1].clone(), shape: f[2].clone(), names: f[3].clone(), path: f[4].clone() })
+        if f.len() != 6 { return State.empty() }
+        out.sources.push(Source { stamp: f[0].clone(), hash: f[1].clone(), shape: f[2].clone(), names: f[3].clone(), members: f[4].clone(), path: f[5].clone() })
     }
     out.args = head[1].clone()
     out.classpath = head[2].clone()
@@ -47,8 +49,8 @@ fn State.parse(text: str) -> State {
 }
 
 fn State.save(s: State, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text = "bloody4\t${s.args}\t${s.classpath}\n"
-    for f in s.sources { text.push("${f.stamp}\t${f.hash}\t${f.shape}\t${f.names}\t${f.path}\n") }
+    let text = "bloody5\t${s.args}\t${s.classpath}\n"
+    for f in s.sources { text.push("${f.stamp}\t${f.hash}\t${f.shape}\t${f.names}\t${f.members}\t${f.path}\n") }
     std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
 }
 
@@ -75,43 +77,196 @@ fn Changes.in_package(c: Changes) -> bool { c.modified.any { p => p.ends_with("/
 
 /// Adds the Kotlin files that a changed Java file may affect and that Kotlin doesn't notice itself: those that name one of its
 /// classes, or that of another Java file whose constants can depend on it. Kotlin does notice when code uses a class without
-/// naming it, such as through a function that returns one, but not when it uses a Java subclass of it.
-/// shortcut: a changed class with a Java subclass recompiles all Kotlin, find the affected files by their members if that gets slow.
+/// naming it, such as through a function that returns one, but not when it uses a Java subclass of it. So then the files that
+/// name one of those are added too, and those with the name of a member that changed.
 fn Changes.add_users(mut c: Changes, old: [Source], now: [Source]) needs { std.sys.Fs } {
     let changed: Set<str> = []
     for p in c.modified { if p.ends_with(".java") { changed.insert(p.clone()) } }
     for p in c.removed { if p.ends_with(".java") { changed.insert(p.clone()) } }
     if changed.len() == 0 { return }
+    let before = [s.clone() for s in old if changed.contains(s.path)]
+    let after = [s.clone() for s in now if changed.contains(s.path)]
     let names: Vec<str> = []
-    for s in old { if changed.contains(s.path) { names.append_move(s.class_names()) } }
-    for s in now { if changed.contains(s.path) { names.append_move(s.class_names()) } }
+    for s in before { names.append_move(s.class_names()) }
+    for s in after { names.append_move(s.class_names()) }
+    // Those that came or went. Code that is still the same can only use one of them by its name, so nothing else about them matters.
+    let fresh = only_one_has(names_in(before), names_in(after))
+    for s in now { if !changed.contains(s.path) { for n in s.class_names() { fresh.remove(n) } } }
+    let moved: Set<str> = []
+    for m in only_one_has(members_in(before, fresh), members_in(after, fresh)).items_view() { moved.insert(m.split("#")[0].clone()) }
+    // But one can hide another class with its name, which the files of its package get with `import java.util.*`. Then what uses it
+    // there is another thing, although its text is the same.
     let all = false
-    let java = [java_shape(std.text.from_utf8_lossy((try std.sys.Fs.read(s.path)).ok() ?? [])) for s in now if s.path.ends_with(".java")]
+    let hiding: Set<str> = []
+    for top in only_one_has(tops_in(before), tops_in(after)).items_view() {
+        let name = std.text.ascii_lower_str(top.split("#")[0])
+        // `has_word` doesn't see those with a `$`.
+        if name.contains("$") { all = true }
+        hiding.insert(name[1..].clone())
+    }
+    let had = members_in(before, [])
+    let java: Vec<(Outline, Api)> = []
+    for s in now {
+        if !s.path.ends_with(".java") { continue }
+        // Nobody knows what is in a file that can't be read.
+        let .Some(bytes) = (try std.sys.Fs.read(s.path)).ok() else { all = true; continue }
+        let outline = java_shape(std.text.from_utf8_lossy(bytes))
+        let .Some(api) = (try java_api(outline.text)).ok() else { all = true; continue }
+        if outline.names.contains("*") { all = true }
+        for i in 0..api.members.len() {
+            if (!changed.contains(s.path) || had.contains("${api.members[i]}#${s.path}")) && has_word(api.texts[i], hiding) { all = true }
+        }
+        java.push((outline, api))
+    }
+    let followed: Set<str> = []
     while true {
-        let more: Vec<str> = []
-        for o in java { if o.values && (names.any { n => o.text.contains(n) }) { more.append_move([n.clone() for n in o.names if !names.contains(n)]) } }
+        let more = with_constants_of(java, names, mut moved, mut followed)
         if more.len() == 0 { break }
         names.append_move(more)
     }
-    if names.contains("*") || (java.any { o => names.any { n => o.parents.contains(n) } }) { all = true }
+
+    let kotlin: Vec<(str, str)> = []
+    for s in now {
+        if s.path.ends_with(".java") { continue }
+        let .Some(bytes) = (try std.sys.Fs.read(s.path)).ok() else { all = true; continue }
+        kotlin.push((s.path.clone(), std.text.from_utf8_lossy(bytes)))
+    }
+    // Those and the classes below them, in both languages, and whether one of these is a Java class.
+    let below = names.clone()
+    let inherited = false
+    let types: Vec<Type> = []
+    let looked: Set<str> = []
+    while true {
+        for (path, text) in kotlin {
+            if looked.contains(path) || !(below.any { n => text.contains(n) }) { continue }
+            looked.insert(path.clone())
+            let .Some(found) = (try kotlin_types(text)).ok() else { all = true; continue }
+            types.append_move(found)
+        }
+        let more = with_constants_of(java, below, mut moved, mut followed)
+        // Java can read a constant through a Kotlin class too.
+        if more.len() > 0 { inherited = true }
+        for (_, api) in java {
+            for t in api.types {
+                if !(t.parents.any { p => below.contains(p) }) { continue }
+                if !fresh.contains(t.name) {
+                    inherited = true
+                    // Code can use an interface with one method without naming anything.
+                    if t.face { all = true }
+                }
+                if !below.contains(t.name) { more.push(t.name.clone()) }
+            }
+        }
+        for t in types {
+            if !below.contains(t.name) && (t.parents.any { p => below.contains(p) }) { more.push(t.name.clone()) }
+            // It extends another class now, although its text is the same.
+            if (t.parents.any { p => hiding.contains(std.text.ascii_lower_str(p)) }) { moved.insert("{") }
+        }
+        if more.len() == 0 { break }
+        below.append_move(more)
+    }
+    if below.contains("*") { all = true }
+    let words: Set<str> = []
+    if inherited {
+        names = below
+        for m in moved.items_view() {
+            if m.starts_with("{") || m.contains("$") || UNNAMED.contains(" $m ") || m.starts_with("component") { all = true }
+            words.append(kotlin_names(m))
+        }
+    }
 
     let users: Vec<str> = []
-    let kotlin = [s.path.clone() for s in now if !s.path.ends_with(".java")]
-    for p in kotlin {
-        // Nobody knows what is in a file that can't be read.
-        let .Some(bytes) = (try std.sys.Fs.read(p)).ok() else { all = true; continue }
-        let text = std.text.from_utf8_lossy(bytes)
-        if !(names.any { n => text.contains(n) }) { continue }
+    for (path, text) in kotlin {
+        let named = names.any { n => text.contains(n) }
         // Then other files can name it another way.
-        if text.contains("typealias") { all = true }
-        users.push(p.clone())
+        if named && text.contains("typealias") { all = true }
+        if named || has_word(text, words) { users.push(path.clone()) }
     }
-    for p in if all { kotlin } else { users } {
-        if !c.modified.contains(p) { c.modified.push(p.clone()) }
-    }
+    if all { users = [s.path.clone() for s in now if !s.path.ends_with(".java")] }
+    for p in users { if !c.modified.contains(p) { c.modified.push(p.clone()) } }
 }
 
-fn Source.class_names(s: Source) -> Vec<str> { [n.clone() for n in s.names.split(" ") if !n.is_empty()] }
+/// The classes in Java files that have constants and mention one of `names`, without those in `followed`. Those constants can have
+/// changed too.
+fn with_constants_of(java: Vec<(Outline, Api)>, names: Vec<str>, mut moved: Set<str>, mut followed: Set<str>) -> Vec<str> {
+    let more: Vec<str> = []
+    for (o, api) in java {
+        if !o.values || followed.contains(o.text) || !(names.any { n => o.text.contains(n) }) { continue }
+        followed.insert(o.text.clone())
+        for c in api.constants { moved.insert(c.clone()) }
+        more.append_move(o.names.clone())
+    }
+    move more
+}
+
+/// Methods that Kotlin code can use without their name, such as with an operator, or that have another one there.
+const UNNAMED: str = " get set contains invoke iterator next hasNext compareTo equals hashCode toString plus minus times div rem mod rangeTo rangeUntil plusAssign minusAssign timesAssign divAssign remAssign modAssign inc dec not unaryPlus unaryMinus getValue setValue provideDelegate charAt keySet entrySet remove byteValue shortValue intValue longValue floatValue doubleValue getDeclaringClass "
+
+/// The names that a member of a Java class can have in Kotlin, in lower case: `isOpen`, `getOpen` and `setOpen` are also properties.
+fn kotlin_names(member: str) -> Set<str> {
+    let name = std.text.ascii_lower_str(member)
+    let out: Set<str> = [name.clone()]
+    for prefix in ["get", "set", "is"] {
+        if name.starts_with(prefix) && name.len() > prefix.len() {
+            out.insert(name[prefix.len()..].clone())
+            out.insert("is${name[prefix.len()..]}")
+        }
+    }
+    move out
+}
+
+fn has_word(text: str, words: Set<str>) -> bool {
+    if words.is_empty() { return false }
+    let lower = std.text.ascii_lower_str(text)
+    let t = std.bytes.of_str(lower)
+    let i: u64 = 0
+    while i < t.len() {
+        let from = i
+        while i < t.len() && is_word(t[i]) { i += 1 }
+        if i > from && words.contains_bytes(t[from..i]) { return true }
+        // To Kotlin, `$price€` is `price` and a sign. Which ones are letters isn't known here, so any part counts.
+        if (t[from..i].any { c => c >= 128 }) { for w in words.items_view() { if lower[from..i].contains(w) { return true } } }
+        i += 1
+    }
+    false
+}
+
+fn Source.class_names(s: Source) -> Vec<str> { words_of(s.names) }
+
+fn names_in(sources: Vec<Source>) -> Set<str> {
+    let out: Set<str> = []
+    for s in sources { for n in s.class_names() { out.insert(n.clone()) } }
+    move out
+}
+
+/// What the files declare, without those that only have classes in `fresh`.
+fn members_in(sources: Vec<Source>, fresh: Set<str>) -> Set<str> {
+    let out: Set<str> = []
+    for s in sources { if (s.class_names().any { n => !fresh.contains(n) }) { for m in words_of(s.members) { out.insert("$m#${s.path}") } } }
+    move out
+}
+
+/// The classes that aren't inside of another one, each with its file and package, because the same name somewhere else hides other ones.
+fn tops_in(sources: Vec<Source>) -> Set<str> {
+    let out: Set<str> = []
+    for s in sources {
+        let members = words_of(s.members)
+        let package = std.text.join([m.clone() for m in members if m.starts_with("{package#")], "")
+        for m in members {
+            if m.starts_with("{") && !m.starts_with("{#") && !m.starts_with("{package#") { out.insert("${m.split("#")[0]}#${s.path}#$package") }
+        }
+    }
+    move out
+}
+
+fn only_one_has(a: Set<str>, b: Set<str>) -> Set<str> {
+    let out: Set<str> = []
+    for x in a.items_view() { if !b.contains(x) { out.insert(x.clone()) } }
+    for x in b.items_view() { if !a.contains(x) { out.insert(x.clone()) } }
+    move out
+}
+
+fn words_of(list: str) -> Vec<str> { [w.clone() for w in list.split(" ") if !w.is_empty()] }
 
 /// What to remember while a compile runs. If it fails or is interrupted, the files it touched stay
 /// marked as changed even when their old text comes back, because the classes may be from either.
@@ -121,15 +276,32 @@ fn State.pending(old: State, now: State, changes: Changes) -> State {
     for p in changes.removed { touched.insert(p.clone()) }
     let sources = [s.clone() for s in old.sources if !touched.contains(s.path)]
     let names: Map<str, str> = []
+    let before: Map<str, str> = []
+    let after: Map<str, str> = []
+    for s in old.sources { before.insert(s.path.clone(), s.members.clone()) }
+    for s in now.sources { after.insert(s.path.clone(), s.members.clone()) }
     for state in [old.clone(), now.clone()] {
         for s in state.sources { if touched.contains(s.path) { names.insert(s.path.clone(), "${names.lookup(s.path) ?? ""} ${s.names}") } }
     }
-    for p in touched.items_view() { sources.push(Source { names: names.remove(p) ?? "*", ..Source.unknown(p) }) }
+    for p in touched.items_view() {
+        let members = either(before.lookup(p) ?? "", after.lookup(p) ?? "")
+        sources.push(Source { names: names.remove(p) ?? "*", members, ..Source.unknown(p) })
+    }
     State {
         args: if old.args == now.args { now.args.clone() } else { UNKNOWN.clone() }
         classpath: if old.classpath == now.classpath { now.classpath.clone() } else { UNKNOWN.clone() }
         sources
     }
+}
+
+/// The members that both have, and the names of the others with a hash that no real one equals.
+fn either(a: str, b: str) -> str {
+    let old = words_of(a)
+    let now = words_of(b)
+    let out = [m.clone() for m in old if now.contains(m)]
+    for m in old { if !now.contains(m) { out.push("${m.split("#")[0]}#$UNKNOWN") } }
+    for m in now { if !old.contains(m) { out.push("${m.split("#")[0]}#$UNKNOWN") } }
+    std.text.join(out, " ")
 }
 
 /// Marks files that were touched or made while the worker ran, because it may have read either version. `after` is what is
@@ -170,8 +342,9 @@ fn scan(dirs: [str], old: [Source]) -> Vec<Source> needs { std.sys.Fs } fails { 
                         let bytes = std.sys.Fs.read(path)?
                         let hash = hex(std.hash.blake3(bytes))
                         let text = std.text.from_utf8_lossy(bytes)
-                        let outline = if e.name.ends_with(".java") { java_shape(text) } else { Outline.of(if e.name.ends_with(".kt") { shape(text) } else { text }) }
-                        out.push(Source { path, stamp, hash, shape: hash_of(outline.text), names: std.text.join(outline.names, " ") })
+                        let java = e.name.ends_with(".java")
+                        let outline = if java { java_shape(text) } else { Outline.of(if e.name.ends_with(".kt") { shape(text) } else { text }) }
+                        out.push(Source { path, stamp, hash, shape: hash_of(outline.text), names: std.text.join(outline.names, " "), members: if java { members_of(outline.text) } else { "" } })
                     }
                 }
             }
@@ -182,6 +355,9 @@ fn scan(dirs: [str], old: [Source]) -> Vec<Source> needs { std.sys.Fs } fails { 
     out.dedup_by { a, b => a.path == b.path }
     move out
 }
+
+/// Without knowing them, every one of them counts as changed when anything does.
+fn members_of(outline: str) -> str { std.text.join(((try java_api(outline)).ok() ?? Api { types: [], members: ["{#${hash_of(outline)}"], texts: [], constants: [] }).members, " ") }
 
 fn file_stamp(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let st = target_stat(path)?
