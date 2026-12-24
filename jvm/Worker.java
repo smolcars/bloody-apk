@@ -721,7 +721,7 @@ public final class Worker {
         try {
             // A folder of its own, because an `aapt2` whose worker was killed can still be writing to the last one.
             try (var files = Files.list(r.dest)) {
-                for (Path old : files.filter(Files::isDirectory).toList()) delete(old);
+                for (Path old : files.filter(f -> f.getFileName().toString().startsWith("new")).toList()) delete(old);
             }
             Path work = Files.createTempDirectory(r.dest, "new");
             own(r, work).getMethod("make", Map.class, Path.class, Path.class).invoke(null, r.settings, work, r.dest);

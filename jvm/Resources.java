@@ -25,18 +25,27 @@ import com.android.utils.StdLogger;
 import com.google.common.util.concurrent.MoreExecutors;
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.stream.Stream;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.stream.Collectors;
 
 /**
- * Makes an app's resources from scratch, with the same code as the Android plugin and in the same order. The worker compiles
+ * Makes an app's resources without Gradle, with the same code as the Android plugin and in the same order. The worker compiles
  * this file itself, against the version of the plugin that the project uses.
  */
 public final class Resources {
@@ -65,7 +74,7 @@ public final class Resources {
 
         SymbolTable own;
         try {
-            link(settings, work);
+            link(settings, work, dest);
         } finally {
             // Never leaves it running, because the next request starts with an empty folder.
             names.exceptionally(e -> null).join();
@@ -92,20 +101,65 @@ public final class Resources {
         }
     }
 
-    static void link(Map<String, List<String>> settings, Path work) throws Exception {
-        Path merged = Files.createDirectories(work.resolve("merged"));
-        Compiler compiler = new Compiler();
-        merge(settings, true, merged, compiler);
-        List<List<String>> commands = compiler.finish();
+    /**
+     * What a merge found to compile, what it looked at, and the compiled files of the values that it wrote, by the file they had.
+     * Only {@code bloody} can tell whether something changed during a request, and so it says which was the last without that.
+     */
+    record Merged(String request, String read, Path out, List<CompileResourceRequest> requests, Map<File, Path> values) {}
+
+    /** Which compiler this is. Another one gets this class loaded again, and must not use what this one compiled. */
+    static final String LOADED = UUID.randomUUID().toString();
+
+    /** The last merge for each {@code dest}. */
+    static final Map<Path, Merged> last = new HashMap<>();
+
+    static void link(Map<String, List<String>> settings, Path work, Path dest) throws Exception {
+        Path out = Files.createDirectories(work.resolve("merged")), kept = Files.createDirectories(dest.resolve("compiled"));
+        String read = read(settings);
+        Merged merged = last.remove(dest);
+        if (merged == null || !merged.request.equals(one(settings, "settled")) || !merged.read.equals(read) || !merged.values.values().stream().allMatch(Files::exists)) {
+            Compiler compiler = new Compiler();
+            merge(settings, true, out, compiler);
+            merged = new Merged(null, read, out, compiler.requests, new ConcurrentHashMap<>());
+        }
+        // By the names that Gradle gives them.
+        Map<String, Path> files = new ConcurrentSkipListMap<>();
+        List<List<String>> commands = compile(merged, work, kept, files);
         List<String> link = new ArrayList<>(List.of("link"));
         // The arguments name the folder `new`, but each request has another one.
         for (String arg : settings.get("link")) link.add(arg.replace(work.resolveSibling("new") + "/", work + "/"));
         // `aapt2` decides by the order of these, and the app's own come after those of its libraries.
-        try (var files = Files.list(merged)) {
-            for (String file : Stream.concat(files, compiler.later.stream()).map(Path::toString).sorted().toList()) link.addAll(List.of("-R", file));
-        }
+        for (Path file : files.values()) link.addAll(List.of("-R", file.toString()));
         commands.add(link);
         aapt2(one(settings, "aapt2"), commands, work);
+        Set<Path> used = Set.copyOf(files.values());
+        try (var old = Files.list(kept)) {
+            for (Path file : old.filter(f -> !used.contains(f)).toList()) Files.delete(file);
+        }
+        last.put(dest, new Merged(one(settings, "request"), read, merged.out, merged.requests, merged.values));
+    }
+
+    /** Everything that a merge looks at: the settings, which files there are, and what is in those with values. */
+    static String read(Map<String, List<String>> settings) throws Exception {
+        Set<String> others = Set.of("check", "request", "settled");
+        List<String> all = settings.entrySet().stream().filter(e -> !others.contains(e.getKey())).map(Object::toString).collect(Collectors.toList());
+        for (String line : settings.get("folders")) {
+            for (String folder : line.split("\t")) {
+                if (!folder.startsWith("/") || !Files.exists(Path.of(folder))) continue;
+                try (var files = Files.walk(Path.of(folder), FileVisitOption.FOLLOW_LINKS)) {
+                    for (Path file : files.sorted().toList()) {
+                        // A link without a target is no file yet.
+                        boolean is = Files.isRegularFile(file), values = is && file.getParent().getFileName().toString().startsWith("values");
+                        all.add(file + " " + (values ? hash(Files.readAllBytes(file)) : is));
+                    }
+                }
+            }
+        }
+        return hash(String.join("\n", all).getBytes(StandardCharsets.UTF_8));
+    }
+
+    static String hash(byte[] bytes) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
     }
 
     static String one(Map<String, List<String>> settings, String name) {
@@ -140,10 +194,60 @@ public final class Resources {
             new ResourcePathEncoding.AbsoluteNotRelocatable("only for messages"))), false);
     }
 
-    /** Compiles like the plugin does: XML and most images with its own compiler, and what that can't do with `aapt2`. */
+    /**
+     * Compiles like the plugin does: XML and most images with its own compiler, unless it already did, and what that can't do with
+     * {@code aapt2}. Returns the commands for that.
+     */
+    static List<List<String>> compile(Merged merged, Path work, Path kept, Map<String, Path> files) throws Exception {
+        List<List<String>> commands = new ArrayList<>();
+        List<CompileResourceRequest> now = new ArrayList<>();
+        for (var request : merged.requests) {
+            if (ResourceCompiler.canCompileResourceInJvm(request.getInputFile(), request.isPngCrunching())) {
+                now.add(request);
+                continue;
+            }
+            List<String> command = new ArrayList<>(List.of("compile"));
+            for (String arg : AaptV2CommandBuilder.makeCompileCommand(request)) command.add(arg.equals(merged.out.toString()) ? work.resolve("merged").toString() : arg);
+            commands.add(command);
+            String name = Aapt2RenamingConventions.compilationRename(request.getInputFile());
+            files.put(name, work.resolve("merged").resolve(name));
+        }
+        for (Exception failed : now.parallelStream().map(request -> {
+            try {
+                File input = request.getInputFile();
+                Path made = merged.values.get(input);
+                if (made == null) made = compile(request, merged.out.getParent(), work, kept);
+                if (input.toPath().startsWith(merged.out.getParent())) merged.values.put(input, made);
+                files.put(Aapt2RenamingConventions.compilationRename(input), made);
+                return null;
+            } catch (Exception e) {
+                return e;
+            }
+        }).filter(e -> e != null).toList()) throw failed;
+        return commands;
+    }
+
+    static Path compile(CompileResourceRequest request, Path merge, Path work, Path kept) throws Exception {
+        Path input = request.getInputFile().toPath(), name = input.subpath(input.getNameCount() - 2, input.getNameCount());
+        byte[] content = Files.readAllBytes(input);
+        // The place of merged values changes every time, and only shows in messages.
+        String source = String.valueOf(request.getSourcePath()).replace(merge.toString(), "");
+        String key = hash(String.join("\n", LOADED, name.toString(), source, "" + request.isPseudoLocalize(), hash(content)).getBytes(StandardCharsets.UTF_8));
+        Path made = kept.resolve(key + ".flat");
+        if (Files.exists(made)) return made;
+        // A copy, because the file can change before the compiler reads it.
+        Path folder = work.resolve("copies").resolve(key), copy = folder.resolve(name);
+        Files.createDirectories(copy.getParent());
+        Files.write(copy, content);
+        var none = new ResourceCompilerOptions();
+        var options = none.copy(null, none.getVisibility(), none.getRequirePngCrunching(), request.isPseudoLocalize(), request.getPartialRFile(), true, none.getVerbose(), request.getSourcePath());
+        ResourceCompiler.compileResource(copy.toFile(), folder.toFile(), options, new BlameLogger(LOG, from -> from));
+        return Files.move(folder.resolve(Aapt2RenamingConventions.compilationRename(copy.toFile())), made, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    /** Only remembers what there is to compile. */
     static final class Compiler implements ResourceCompilationService {
         final List<CompileResourceRequest> requests = new ArrayList<>();
-        final List<Path> later = new ArrayList<>();
 
         @Override
         public void submitCompile(CompileResourceRequest request) {
@@ -153,35 +257,6 @@ public final class Resources {
         @Override
         public File compileOutputFor(CompileResourceRequest request) {
             return new File(request.getOutputDirectory(), Aapt2RenamingConventions.compilationRename(request.getInputFile()));
-        }
-
-        /** Returns the commands that are left for `aapt2`. */
-        List<List<String>> finish() throws Exception {
-            List<List<String>> commands = new ArrayList<>();
-            List<CompileResourceRequest> now = new ArrayList<>();
-            for (var request : requests) {
-                if (ResourceCompiler.canCompileResourceInJvm(request.getInputFile(), request.isPngCrunching())) {
-                    now.add(request);
-                    continue;
-                }
-                List<String> command = new ArrayList<>(List.of("compile"));
-                command.addAll(AaptV2CommandBuilder.makeCompileCommand(request));
-                commands.add(command);
-                later.add(compileOutputFor(request).toPath());
-            }
-            for (Exception failed : now.parallelStream().map(Compiler::compile).filter(e -> e != null).toList()) throw failed;
-            return commands;
-        }
-
-        static Exception compile(CompileResourceRequest request) {
-            try {
-                var none = new ResourceCompilerOptions();
-                var options = none.copy(null, none.getVisibility(), none.getRequirePngCrunching(), request.isPseudoLocalize(), request.getPartialRFile(), true, none.getVerbose(), request.getSourcePath());
-                ResourceCompiler.compileResource(request.getInputFile(), request.getOutputDirectory(), options, new BlameLogger(LOG, source -> source));
-                return null;
-            } catch (Exception e) {
-                return e;
-            }
         }
 
         @Override

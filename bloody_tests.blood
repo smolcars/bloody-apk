@@ -405,6 +405,42 @@ test "a file that went away while Gradle ran is noticed, one that was never ther
         }
         assert setup_touched(at, [inputs[1].clone()], started)
         assert setup_touched(at, [inputs[2].clone()], started)
+
+        // Behind a link to something that was only there for a moment.
+        std.sys.Fs.make_dir_all("$dir/links")?
+        std.sys.Fs.symlink("../../made", "$dir/links/first")?
+        std.sys.Fs.symlink("links/first", "$dir/second")?
+        let later = next_moment(tmp.join("clock")?)?
+        let ways = ["$dir/links", "$dir/links/first", "$dir/links/first/deeper", "$dir/second"]
+        assert !(ways.any { w => touched_since(w, later) })
+        std.sys.write_text(tmp.join("made")?, "")?
+        std.sys.Fs.remove(tmp.join("made")?)?
+        assert ways.all { w => touched_since(w, later) }
+
+        // A file in a folder that is a link, and leads through another one.
+        std.sys.Fs.make_dir_all("$dir/linked")?
+        std.sys.Fs.symlink("../link/f", "$dir/linked/f")?
+        let last = next_moment(tmp.join("clock")?)?
+        assert !touched_since("$dir/linked", last)
+        for to in ["../two", "../one"] {
+            std.sys.Fs.remove("$dir/link")?
+            std.sys.Fs.symlink(to, "$dir/link")?
+        }
+        assert touched_since("$dir/linked", last)
+
+        // Links without a target that lead through another one, and one that ends with a slash.
+        std.sys.Fs.symlink("../link/nothing", "$dir/linked/through")?
+        std.sys.Fs.symlink("../link/", "$dir/linked/slash")?
+        std.sys.Fs.symlink("../links/first/", "$dir/linked/both")?
+        let latest = next_moment(tmp.join("clock")?)?
+        assert !(["linked/through", "linked/slash", "linked/both", "circle"].any { w => touched_since("$dir/$w", latest) })
+        for to in ["../two", "../one"] {
+            std.sys.Fs.remove("$dir/link")?
+            std.sys.Fs.symlink(to, "$dir/link")?
+        }
+        std.sys.write_text(tmp.join("made")?, "")?
+        std.sys.Fs.remove(tmp.join("made")?)?
+        for w in ["through", "slash", "both"] { assert touched_since("$dir/linked/$w", latest) }
     }
 }
 

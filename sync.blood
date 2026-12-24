@@ -173,6 +173,13 @@ fn next_moment(folder: str) -> std.time.Timestamp needs { std.sys.Fs, std.sys.Cl
     now
 }
 
+/// Where the link at `way` leads. Not with a slash at the end, because then the system looks past another link there.
+fn behind(way: str, target: str) -> str {
+    let to = std.path.join(std.path.parent(way) ?? "/", target)
+    while to.len() > 1 && to.ends_with("/") { to = to[..to.len() - 1].clone() }
+    move to
+}
+
 /// Whether a link on the way to `path` was made or replaced, or one on the way to where such a link leads.
 fn relinked_since(path: str, time: std.time.Timestamp) -> bool needs { std.sys.Fs } {
     let way = path.clone()
@@ -181,26 +188,42 @@ fn relinked_since(path: str, time: std.time.Timestamp) -> bool needs { std.sys.F
         if (try std.sys.Fs.read_link(way)).ok() is .Some(target) {
             if (try std.sys.Fs.stat(way)).ok() is .Some(st) { if st.changed.ns >= time.ns { return true } }
             // Links in a circle lead nowhere.
-            if is_there(way) && relinked_since(std.path.join(folder, target), time) { return true }
+            if is_there(way) && relinked_since(behind(way, target), time) { return true }
         }
         way = folder
     }
     false
 }
 
+/// Whether `path`, which isn't there, may have been since then. That shows in the folder it was in, also in the one that a link leads to.
+/// Links in a circle lead nowhere, so it follows no more than `links`.
+fn gone_since(path: str, time: std.time.Timestamp, links: i64 = 40) -> bool needs { std.sys.Fs } {
+    let way = path.clone()
+    while !is_there(way) {
+        let folder = std.path.parent(way) ?? "/"
+        if (try std.sys.Fs.read_link(way)).ok() is .Some(target) {
+            if links > 0 && gone_since(behind(way, target), time, links - 1) { return true }
+        }
+        way = folder
+    }
+    if (try target_stat(way)).ok() is .Some(st) { if st.changed.ns >= time.ns { return true } }
+    relinked_since(way, time)
+}
+
 /// Whether the file or folder, a link that leads there or with `deep` anything in the folder was written, replaced or removed.
 /// `logic` is the same as in `classpath_key`.
+/// shortcut: not whether a folder further up was swapped for another one and back, because Gradle and others add things there all the time.
+/// Look at those too if a tool ever does that.
 fn touched_since(path: str, time: std.time.Timestamp, deep: bool = true, logic: bool = false) -> bool needs { std.sys.Fs } {
     if relinked_since(path, time) { return true }
-    let above = path.clone()
-    while (try target_stat(above)).ok() is .None { above = std.path.parent(above) ?? "/" }
-    // What was removed shows in the folder it was in.
-    if above != path && (try target_stat(above)).ok() is .Some(st) && st.changed.ns >= time.ns { return true }
     let todo: Vec<str> = [path.clone()]
     while (try todo.pop()).ok() is .Some(each) {
         let target = (try target_stat(each)).ok()
+        if target is .None && gone_since(each, time) { return true }
         for found in [(try std.sys.Fs.stat(each)).ok(), target] {
-            if found is .Some(st) && st.changed.ns >= time.ns { return true }
+            if found is .Some(st) {
+                if st.changed.ns >= time.ns || (st.kind is .Symlink && relinked_since(each, time)) { return true }
+            }
         }
         if deep && target is .Some(st) && st.kind is .Dir {
             todo.append_move(inside(each, path, logic) ?? [])
