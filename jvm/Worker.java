@@ -632,6 +632,9 @@ public final class Worker {
         ByteArrayOutputStream config = new ByteArrayOutputStream();
         new ObjectOutputStream(config).writeObject(builderType.getMethod("build").invoke(builder));
 
+        // KSP remembers which files were in a jar, but the jar may be a new one by now.
+        Object kept = kspLoader.loadClass("ksp.org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment").getField("Companion").get(null);
+        kept.getClass().getMethod("disposeApplicationEnvironment").invoke(kept);
         PrintStream console = System.out;
         try (URLClassLoader loader = new URLClassLoader(urls(r.processors), kspLoader)) {
             List<Object> providers = new ArrayList<>();
